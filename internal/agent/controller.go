@@ -239,17 +239,9 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 			return
 		}
 
-		outcome := Executor{Registry: c.registry, Boundary: c.boundary}.Run(ctx, PlanBatch(round.Calls, c.registry))
+		outcome := Executor{Registry: c.registry, Boundary: c.boundary, Sink: c.sink, TurnID: running.id}.Run(ctx, PlanBatch(round.Calls, c.registry))
 		for _, message := range outcome.Messages(running.id, roundNum) {
 			c.transcript.Append(message)
-		}
-		for _, result := range outcome.Results {
-			c.sink.Emit(event.ToolResult{
-				CallID:    result.Call.ID,
-				Output:    result.Result.Visible,
-				Truncated: result.Result.Truncated,
-				Err:       result.Broken,
-			})
 		}
 		switch {
 		case outcome.Interrupted:

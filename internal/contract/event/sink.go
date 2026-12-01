@@ -17,6 +17,9 @@ const SinkBufferSize = 256
 //
 // Emit must not block. A frontend that cannot keep up loses events rather than pushing back-pressure
 // onto the model, because a stalled loop is worse than a missing row.
+//
+// The engine calls Emit once at a time, even while tools run in parallel, so a sink needs no locking to
+// protect itself from the engine. It may call back into the controller from inside Emit.
 type Sink interface {
 	Emit(Event)
 }
