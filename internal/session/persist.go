@@ -1,6 +1,9 @@
 package session
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // NewPersistent makes a transcript that writes every message to a session's log as well as keeping it.
 //
@@ -15,14 +18,20 @@ func NewPersistent(layout Layout) (*Transcript, error) {
 	if fileExists(layout.Events) {
 		return nil, fmt.Errorf("%w: %s", ErrSessionExists, layout.Events)
 	}
-	if err := Create(layout); err != nil {
+	// The lease is taken before anything is created or written: a session open anywhere, in this process or another,
+	// is refused, and a refused open changes nothing on disk.
+	held, _, err := acquireLease(layout)
+	if err != nil {
 		return nil, err
+	}
+	if createErr := Create(layout); createErr != nil {
+		return nil, errors.Join(createErr, held.release())
 	}
 	log, err := CreateLog(layout.Events, layout.Canonical)
 	if err != nil {
-		return nil, fmt.Errorf("opening the session: %w", err)
+		return nil, errors.Join(fmt.Errorf("opening the session: %w", err), held.release())
 	}
-	return &Transcript{log: log}, nil
+	return &Transcript{log: log, lease: held}, nil
 }
 
 // LoadPersistent opens an existing session and fills the transcript from its log, salvaging a torn tail.
@@ -31,13 +40,20 @@ func NewPersistent(layout Layout) (*Transcript, error) {
 // damaged file, and a resumed one must not overwrite one. Recovering here rather than in the caller means the notice
 // about what was set aside travels with the transcript that lost it.
 func LoadPersistent(layout Layout) (*Transcript, Recovered, error) {
-	recovered, err := Recover(layout)
+	// The lease is taken before Recover runs: salvaging would read the log while another process may be writing it,
+	// and the salvage could cut the live process's half-written record off.
+	held, reclaimed, err := acquireLease(layout)
 	if err != nil {
 		return nil, Recovered{}, err
 	}
+	recovered, err := Recover(layout)
+	if err != nil {
+		return nil, Recovered{}, errors.Join(err, held.release())
+	}
+	recovered.Reclaimed = reclaimed
 	log, err := CreateLog(layout.Events, layout.Canonical)
 	if err != nil {
-		return nil, Recovered{}, fmt.Errorf("opening the session: %w", err)
+		return nil, Recovered{}, errors.Join(fmt.Errorf("opening the session: %w", err), held.release())
 	}
-	return &Transcript{messages: recovered.Messages, log: log}, recovered, nil
+	return &Transcript{messages: recovered.Messages, log: log, lease: held}, recovered, nil
 }

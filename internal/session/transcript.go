@@ -1,6 +1,10 @@
 package session
 
-import "pretty-reasonix/internal/contract/provider"
+import (
+	"errors"
+
+	"pretty-reasonix/internal/contract/provider"
+)
 
 // Message is one entry in the transcript, which is deliberately wider than
 // provider.Message: the record keeps what the wire has no field for (an id, the
@@ -37,6 +41,9 @@ type Transcript struct {
 	// disk. Nothing else in this type changes, which is why persistence arrives without a second
 	// code path through the controller.
 	log *Log
+	// lease is the exclusive lock on the session's lock file, held for as long as the session is open.
+	// Nil for a transcript built in memory.
+	lease *lease
 	// closed records that the log has been finished, so a later append is reported as the mistake it is rather than
 	// silently dropped.
 	closed bool
@@ -71,7 +78,7 @@ func (t *Transcript) Append(m Message) {
 // look exactly like a transcript that worked, which is the failure mode this whole store exists to prevent.
 func (t *Transcript) WriteError() error { return t.writeErr }
 
-// Close finishes the session's log. It is safe on a transcript that has none.
+// Close finishes the session's log and gives its lease back. It is safe on a transcript that has neither.
 func (t *Transcript) Close() error {
 	if t.log == nil || t.closed {
 		// A second Close is a no-op rather than an error about a closed descriptor: the caller closes explicitly for
@@ -79,13 +86,13 @@ func (t *Transcript) Close() error {
 		return t.writeErr
 	}
 	t.closed = true
-	log := t.log
+	// The lease goes last: until the files are closed this process can still write them.
+	closeErr := errors.Join(t.log.Close(), t.lease.release())
 	// A write that already failed is the more useful of the two errors: it names what went wrong with the conversation.
 	if t.writeErr != nil {
-		_ = log.Close()
 		return t.writeErr
 	}
-	return log.Close()
+	return closeErr
 }
 
 // All returns a copy of the record, so a caller can read the whole history

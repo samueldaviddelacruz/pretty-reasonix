@@ -52,7 +52,7 @@ func TestWhichSessionARunOpens(t *testing.T) {
 		paths := sessions(t)
 		old := seed(t, paths, "old", "an earlier question")
 
-		layout, resumed, _, err := openSession(paths, Options{Now: now}, "new-id")
+		layout, resumed, err := openSession(paths, Options{Now: now}, "new-id")
 		if err != nil {
 			t.Fatalf("openSession: %v", err)
 		}
@@ -70,7 +70,7 @@ func TestWhichSessionARunOpens(t *testing.T) {
 		seed(t, paths, "older", "first")
 		newest := seed(t, paths, "newer", "second")
 
-		layout, resumed, _, err := openSession(paths, Options{Now: now, Continue: true}, "fresh-id")
+		layout, resumed, err := openSession(paths, Options{Now: now, Continue: true}, "fresh-id")
 		if err != nil {
 			t.Fatalf("openSession: %v", err)
 		}
@@ -82,7 +82,7 @@ func TestWhichSessionARunOpens(t *testing.T) {
 	t.Run("continue with nothing to continue is a fresh session", func(t *testing.T) {
 		t.Parallel()
 		paths := sessions(t)
-		layout, resumed, _, err := openSession(paths, Options{Now: now, Continue: true}, "the-new-one")
+		layout, resumed, err := openSession(paths, Options{Now: now, Continue: true}, "the-new-one")
 		if err != nil {
 			t.Fatalf("an empty directory was an error: %v", err)
 		}
@@ -100,7 +100,7 @@ func TestWhichSessionARunOpens(t *testing.T) {
 		seed(t, paths, "chosen", "the parser question")
 		seed(t, paths, "other", "something else")
 
-		layout, resumed, _, err := openSession(paths, Options{Now: now, Resume: "chosen"}, "fresh-id")
+		layout, resumed, err := openSession(paths, Options{Now: now, Resume: "chosen"}, "fresh-id")
 		if err != nil {
 			t.Fatalf("openSession: %v", err)
 		}
@@ -115,7 +115,7 @@ func TestWhichSessionARunOpens(t *testing.T) {
 		seed(t, paths, "a", "the parser question")
 		seed(t, paths, "b", "the parser rewrite")
 
-		_, _, _, err := openSession(paths, Options{Now: now, Resume: "parser"}, "fresh-id")
+		_, _, err := openSession(paths, Options{Now: now, Resume: "parser"}, "fresh-id")
 		if !errors.Is(err, session.ErrAmbiguousSession) {
 			t.Fatalf("an ambiguous resume returned %v", err)
 		}
@@ -126,7 +126,7 @@ func TestWhichSessionARunOpens(t *testing.T) {
 		paths := sessions(t)
 		original := seed(t, paths, "original", "the conversation worth keeping")
 
-		layout, resumed, _, err := openSession(paths, Options{Now: now, Continue: true, Copy: true}, "copied-id")
+		layout, resumed, err := openSession(paths, Options{Now: now, Continue: true, Copy: true}, "copied-id")
 		if err != nil {
 			t.Fatalf("--copy failed: %v", err)
 		}
@@ -147,10 +147,80 @@ func TestWhichSessionARunOpens(t *testing.T) {
 	t.Run("copy without a session to copy is refused", func(t *testing.T) {
 		t.Parallel()
 		paths := sessions(t)
-		if _, _, _, err := openSession(paths, Options{Now: now, Copy: true}, "fresh-id"); err == nil {
+		if _, _, err := openSession(paths, Options{Now: now, Copy: true}, "fresh-id"); err == nil {
 			t.Error("--copy on its own was accepted")
 		}
 	})
+}
+
+// TestChoosingASessionWritesNothing: which session a run belongs to is decided before anything is held, and another
+// process may be writing the one that was chosen. Salvaging it here would cut off that process's half-written record.
+func TestChoosingASessionWritesNothing(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+	for name, options := range map[string]Options{
+		"continue": {Now: now, Continue: true},
+		"resume":   {Now: now, Resume: "busy"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			paths := sessions(t)
+			layout := seed(t, paths, "busy", "a question")
+			body, err := os.ReadFile(layout.Events)
+			if err != nil {
+				t.Fatalf("ReadFile: %v", err)
+			}
+			torn := string(body) + `{"schema_version":1,"type":"app`
+			if writeErr := os.WriteFile(layout.Events, []byte(torn), session.ModeTranscript); writeErr != nil {
+				t.Fatalf("WriteFile: %v", writeErr)
+			}
+
+			if _, _, openErr := openSession(paths, options, "fresh-id"); openErr != nil {
+				t.Fatalf("openSession: %v", openErr)
+			}
+			after, err := os.ReadFile(layout.Events)
+			if err != nil || string(after) != torn {
+				t.Errorf("choosing the session changed its log (%v)", err)
+			}
+		})
+	}
+}
+
+// TestARefusedRunOpensNothing: the transcript a run opens is the one that holds the session, and what the open found out is
+// handed back so the frontend can say it.
+func TestARefusedRunOpensNothing(t *testing.T) {
+	t.Parallel()
+	paths := sessions(t)
+	layout := seed(t, paths, "busy", "a question")
+	first, _, err := openTranscript(layout, true)
+	if err != nil {
+		t.Fatalf("openTranscript: %v", err)
+	}
+	if _, _, secondErr := openTranscript(layout, true); !errors.Is(secondErr, session.ErrSessionInUse) {
+		t.Errorf("a second run opened the session: %v", secondErr)
+	}
+	if closeErr := first.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+
+	// Torn now, with nobody holding it: this open salvages, and says so.
+	body, err := os.ReadFile(layout.Events)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if writeErr := os.WriteFile(layout.Events, append(body, []byte(`{"sch`)...), session.ModeTranscript); writeErr != nil {
+		t.Fatalf("WriteFile: %v", writeErr)
+	}
+	again, recovered, err := openTranscript(layout, true)
+	if err != nil {
+		t.Fatalf("openTranscript: %v", err)
+	}
+	if recovered.Dropped == 0 {
+		t.Error("what the open had to set aside was not handed back")
+	}
+	if closeErr := again.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
 }
 
 // TestCloseReleasesTheWorkspaceHandle is the review finding: the directory descriptor a run is confined to was opened and
@@ -159,7 +229,7 @@ func TestCloseReleasesTheWorkspaceHandle(t *testing.T) {
 	t.Parallel()
 	paths := sessions(t)
 	now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
-	layout, _, _, err := openSession(paths, Options{Now: now}, "sess-close")
+	layout, _, err := openSession(paths, Options{Now: now}, "sess-close")
 	if err != nil {
 		t.Fatalf("openSession: %v", err)
 	}
