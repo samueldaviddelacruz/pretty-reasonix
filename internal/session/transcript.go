@@ -37,6 +37,9 @@ type Transcript struct {
 	// disk. Nothing else in this type changes, which is why persistence arrives without a second
 	// code path through the controller.
 	log *Log
+	// lease is the exclusive lock on the session's lock file, held for as long as the session is open.
+	// Nil for a transcript built in memory.
+	lease *lease
 	// closed records that the log has been finished, so a later append is reported as the mistake it is rather than
 	// silently dropped.
 	closed bool
@@ -73,19 +76,32 @@ func (t *Transcript) WriteError() error { return t.writeErr }
 
 // Close finishes the session's log. It is safe on a transcript that has none.
 func (t *Transcript) Close() error {
-	if t.log == nil || t.closed {
+	if t.closed {
 		// A second Close is a no-op rather than an error about a closed descriptor: the caller closes explicitly for
-		// the error and defers one as a safety net, and both are reasonable.
+		// the error and defers one as a safety net, and both are reasonable. It never touches a lease somebody else
+		// now holds, because the transcript gave it away.
 		return t.writeErr
 	}
 	t.closed = true
 	log := t.log
 	// A write that already failed is the more useful of the two errors: it names what went wrong with the conversation.
-	if t.writeErr != nil {
-		_ = log.Close()
-		return t.writeErr
+	var closeErr error
+	if log != nil {
+		if t.writeErr != nil {
+			_ = log.Close()
+			closeErr = t.writeErr
+		} else {
+			closeErr = log.Close()
+		}
+	} else {
+		closeErr = t.writeErr
 	}
-	return log.Close()
+	// The lease is released only after the log's files are closed, and on every path — including a failed write.
+	if lease := t.lease; lease != nil {
+		t.lease = nil
+		lease.release()
+	}
+	return closeErr
 }
 
 // All returns a copy of the record, so a caller can read the whole history

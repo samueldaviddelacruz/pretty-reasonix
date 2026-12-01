@@ -142,7 +142,7 @@ func Build(options Options) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	layout, resumed, recovered, err := openSession(paths, options, id)
+	layout, resumed, err := openSession(paths, options, id)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +165,7 @@ func Build(options Options) (*Run, error) {
 	}
 
 	// Opened here, last: everything that can fail has failed by now.
-	transcript, openErr := openTranscript(layout, resumed)
+	transcript, recovered, openErr := openTranscript(layout, resumed)
 	if openErr != nil {
 		_ = confined.Close()
 		return nil, openErr
@@ -269,54 +269,54 @@ func resolveEffort(cfg *config.Config, resolved model.Model, flag string) (provi
 // fresh one — and a continue with nothing to continue is deliberately *not* an error: a first run is the common case,
 // and refusing it would make `--continue` unusable in a script that also runs for the first time. The caller reports
 // that it started fresh, which is the notice the criterion asks for.
-func openSession(paths config.Paths, options Options, id string) (session.Layout, bool, session.Recovered, error) {
+func openSession(paths config.Paths, options Options, id string) (session.Layout, bool, error) {
 	fresh := session.NewLayout(paths.SessionsDir, id)
 
 	switch {
 	case options.Resume != "":
 		resolved, err := session.Resolve(paths.SessionsDir, options.Resume, options.Now)
 		if err != nil {
-			return session.Layout{}, false, session.Recovered{}, err
+			return session.Layout{}, false, err
 		}
 		if options.Copy {
 			copied, copyErr := session.Copy(resolved, id, options.Now)
 			// Resumed, because the copy *is* the session this run continues: its messages have to be loaded, and
 			// NewPersistent would refuse the file Copy has just written.
-			return copied, true, session.Recovered{}, copyErr
+			return copied, true, copyErr
 		}
-		recovered, err := session.Recover(resolved)
-		return resolved, true, recovered, err
+		// Choosing the session writes nothing: another process may be writing the one that was chosen, and
+		// salvaging it here would cut that process's half-written record off.
+		return resolved, true, nil
 
 	case options.Continue:
 		newest, found, err := session.Newest(paths.SessionsDir)
 		if err != nil {
-			return session.Layout{}, false, session.Recovered{}, err
+			return session.Layout{}, false, err
 		}
 		if !found {
-			return fresh, false, session.Recovered{}, nil
+			return fresh, false, nil
 		}
 		if options.Copy {
 			copied, copyErr := session.Copy(newest, id, options.Now)
-			return copied, true, session.Recovered{}, copyErr
+			return copied, true, copyErr
 		}
-		recovered, err := session.Recover(newest)
-		return newest, true, recovered, err
+		return newest, true, nil
 
 	default:
 		if options.Copy {
 			// A copy of nothing is nothing: reported rather than silently starting fresh, because the person asked for
 			// something specific and got something else.
-			return session.Layout{}, false, session.Recovered{}, errors.New("--copy needs --resume or --continue")
+			return session.Layout{}, false, errors.New("--copy needs --resume or --continue")
 		}
-		return fresh, false, session.Recovered{}, nil
+		return fresh, false, nil
 	}
 }
 
-// openTranscript opens a session for appending, existing or new.
-func openTranscript(layout session.Layout, resumed bool) (*session.Transcript, error) {
+// openTranscript opens a session for appending, existing or new, and reports what the open found out.
+func openTranscript(layout session.Layout, resumed bool) (*session.Transcript, session.Recovered, error) {
 	if resumed {
-		transcript, _, err := session.LoadPersistent(layout)
-		return transcript, err
+		return session.LoadPersistent(layout)
 	}
-	return session.NewPersistent(layout)
+	transcript, err := session.NewPersistent(layout)
+	return transcript, session.Recovered{}, err
 }

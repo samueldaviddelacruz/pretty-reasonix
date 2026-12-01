@@ -15,14 +15,22 @@ func NewPersistent(layout Layout) (*Transcript, error) {
 	if fileExists(layout.Events) {
 		return nil, fmt.Errorf("%w: %s", ErrSessionExists, layout.Events)
 	}
-	if err := Create(layout); err != nil {
+	// The lease is taken before anything is created or written: a session open anywhere, in this process or another,
+	// is refused, and a refused open changes nothing on disk.
+	lease, _, err := acquireLease(layout)
+	if err != nil {
 		return nil, err
+	}
+	if createErr := Create(layout); createErr != nil {
+		lease.release()
+		return nil, createErr
 	}
 	log, err := CreateLog(layout.Events, layout.Canonical)
 	if err != nil {
+		lease.release()
 		return nil, fmt.Errorf("opening the session: %w", err)
 	}
-	return &Transcript{log: log}, nil
+	return &Transcript{log: log, lease: lease}, nil
 }
 
 // LoadPersistent opens an existing session and fills the transcript from its log, salvaging a torn tail.
@@ -31,13 +39,22 @@ func NewPersistent(layout Layout) (*Transcript, error) {
 // damaged file, and a resumed one must not overwrite one. Recovering here rather than in the caller means the notice
 // about what was set aside travels with the transcript that lost it.
 func LoadPersistent(layout Layout) (*Transcript, Recovered, error) {
-	recovered, err := Recover(layout)
+	// The lease is taken before Recover runs: salvaging would read the log while another process may be writing it,
+	// and the salvage could cut the live process's half-written record off.
+	lease, reclaimed, err := acquireLease(layout)
 	if err != nil {
 		return nil, Recovered{}, err
 	}
+	recovered, err := Recover(layout)
+	if err != nil {
+		lease.release()
+		return nil, Recovered{}, err
+	}
+	recovered.Reclaimed = reclaimed
 	log, err := CreateLog(layout.Events, layout.Canonical)
 	if err != nil {
+		lease.release()
 		return nil, Recovered{}, fmt.Errorf("opening the session: %w", err)
 	}
-	return &Transcript{messages: recovered.Messages, log: log}, recovered, nil
+	return &Transcript{messages: recovered.Messages, log: log, lease: lease}, recovered, nil
 }

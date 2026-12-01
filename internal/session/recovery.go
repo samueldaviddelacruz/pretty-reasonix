@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 var (
@@ -32,6 +33,9 @@ type Recovered struct {
 	// nothing was discarded, which is the ordinary case.
 	Dropped int
 	Damaged string
+	// Reclaimed is who held the session and ended without closing it, or nil when there was nobody to reclaim.
+	// A non-nil zero holder means the contents could not be read as a holder.
+	Reclaimed *Holder
 }
 
 // Notice is a sentence a frontend can show for a recovery, or empty when there was nothing to report.
@@ -39,11 +43,15 @@ type Recovered struct {
 // It lives here rather than in a frontend because the facts are here: how many bytes were lost and where they went is
 // something only this package knows, and a frontend that had to reconstruct it would eventually get it wrong.
 func (r Recovered) Notice() string {
-	if r.Dropped == 0 {
-		return ""
+	var parts []string
+	if r.Reclaimed != nil {
+		parts = append(parts, fmt.Sprintf("took over the session from %s", r.Reclaimed))
 	}
-	return fmt.Sprintf("set aside %d unreadable bytes at the end of the session, kept in %s",
-		r.Dropped, filepath.Base(r.Damaged))
+	if r.Dropped > 0 {
+		parts = append(parts, fmt.Sprintf("set aside %d unreadable bytes at the end of the session, kept in %s",
+			r.Dropped, filepath.Base(r.Damaged)))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // Recover reads a session's log, salvaging whatever prefix is sound.
