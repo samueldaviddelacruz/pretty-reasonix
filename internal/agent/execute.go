@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"sync"
 
+	"pretty-reasonix/internal/contract/event"
 	"pretty-reasonix/internal/contract/provider"
+	"pretty-reasonix/internal/contract/tool"
 	"pretty-reasonix/internal/session"
 	sessiontool "pretty-reasonix/internal/tool"
 )
@@ -32,6 +34,12 @@ type Executor struct {
 	// It exists separately from MaxParallel because the planner already chunks a run to that size, and a
 	// caller may want a lower ceiling (a test, or a machine doing something else) without changing the plan.
 	Concurrency int
+	// Sink is where dispatch and result events go. A nil sink is allowed: an executor with no sink runs
+	// the same way, it just reports nothing.
+	Sink event.Sink
+	// TurnID is the turn the events belong to. Events carry it so a frontend can tell one turn's rows
+	// from the next turn's without trusting the order it was told.
+	TurnID string
 }
 
 // ToolOutcome is what one call produced.
@@ -86,6 +94,7 @@ func (e Executor) Run(ctx context.Context, plan Plan) Outcome {
 		limit = MaxParallel
 	}
 
+	var emitMu sync.Mutex
 	var done []ToolOutcome
 	for _, segment := range plan.Segments {
 		// Checked before each segment rather than inside it: a cancelled turn should not start work it will
@@ -95,9 +104,9 @@ func (e Executor) Run(ctx context.Context, plan Plan) Outcome {
 			break
 		}
 		if !segment.Parallel || len(segment.Calls) == 1 {
-			done = append(done, e.runSerially(ctx, segment.Calls)...)
+			done = append(done, e.runSerially(ctx, segment.Calls, &emitMu)...)
 		} else {
-			done = append(done, e.runTogether(ctx, segment.Calls, limit)...)
+			done = append(done, e.runTogether(ctx, segment.Calls, limit, &emitMu)...)
 		}
 		if ctx.Err() != nil {
 			outcome.Interrupted = true
@@ -109,19 +118,19 @@ func (e Executor) Run(ctx context.Context, plan Plan) Outcome {
 }
 
 // runSerially runs calls one at a time, in order.
-func (e Executor) runSerially(ctx context.Context, calls []provider.ToolCall) []ToolOutcome {
+func (e Executor) runSerially(ctx context.Context, calls []provider.ToolCall, emitMu *sync.Mutex) []ToolOutcome {
 	results := make([]ToolOutcome, 0, len(calls))
 	for _, call := range calls {
 		if ctx.Err() != nil {
 			break
 		}
-		results = append(results, e.runOne(ctx, call))
+		results = append(results, e.runOne(ctx, call, emitMu))
 	}
 	return results
 }
 
 // runTogether runs a parallel segment with a cap, writing each result where it belongs.
-func (e Executor) runTogether(ctx context.Context, calls []provider.ToolCall, limit int) []ToolOutcome {
+func (e Executor) runTogether(ctx context.Context, calls []provider.ToolCall, limit int, emitMu *sync.Mutex) []ToolOutcome {
 	// Sized before anything starts, and written by index: no goroutine appends.
 	results := make([]ToolOutcome, len(calls))
 	slots := make(chan struct{}, limit)
@@ -138,7 +147,7 @@ func (e Executor) runTogether(ctx context.Context, calls []provider.ToolCall, li
 			// The slot is taken inside the goroutine so acquiring it cannot block the loop that starts them.
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			results[index] = e.runOne(ctx, call)
+			results[index] = e.runOne(ctx, call, emitMu)
 		}(index, call)
 	}
 	wg.Wait()
@@ -150,11 +159,13 @@ func (e Executor) runTogether(ctx context.Context, calls []provider.ToolCall, li
 // One path for both failure kinds. A tool that returns bad news has it in Result.Err and the outcome records a
 // result; a tool that breaks has it in Broken. Both end up in the same slice, bounded the same way, so the
 // transcript cannot grow two shapes for "the tool did not do what was asked".
-func (e Executor) runOne(ctx context.Context, call provider.ToolCall) ToolOutcome {
+func (e Executor) runOne(ctx context.Context, call provider.ToolCall, emitMu *sync.Mutex) ToolOutcome {
 	outcome := ToolOutcome{Call: call}
 	found, known := e.Registry.Lookup(call.Name)
+	e.emitDispatch(call, found, known, emitMu)
 	if !known {
 		outcome.Broken = fmt.Errorf("%w: %q", ErrUnknownTool, call.Name)
+		e.emitResult(outcome, emitMu)
 		return outcome
 	}
 
@@ -167,18 +178,73 @@ func (e Executor) runOne(ctx context.Context, call provider.ToolCall) ToolOutcom
 		if ctx.Err() != nil {
 			// Cancelled while it ran, so the failure is the interruption rather than anything the tool did.
 			outcome.Broken = ctx.Err()
+			e.emitResult(outcome, emitMu)
 			return outcome
 		}
 		outcome.Broken = fmt.Errorf("%s: %w", call.Name, err)
+		e.emitResult(outcome, emitMu)
 		return outcome
 	}
 	bounded, boundErr := e.Boundary.Bound(result)
 	if boundErr != nil {
 		outcome.Broken = fmt.Errorf("%s: %w", call.Name, boundErr)
+		e.emitResult(outcome, emitMu)
 		return outcome
 	}
 	outcome.Result = bounded
+	e.emitResult(outcome, emitMu)
 	return outcome
+}
+
+// emitDispatch says the call is about to start. It is emitted before the tool runs so a frontend can
+// show the row before the work is underway, and it carries the tool's own claim of being read-only: a
+// tool that says nothing is reported as not read-only, because "not claimed" is not "claimed falsely".
+func (e Executor) emitDispatch(call provider.ToolCall, found tool.Tool, known bool, emitMu *sync.Mutex) {
+	if e.Sink == nil {
+		return
+	}
+	// Serialized across the whole batch: the sink is not thread-safe (the printer, the reducer), and a
+	// sink may call back into the controller, so emissions must not overlap.
+	emitMu.Lock()
+	defer emitMu.Unlock()
+	readOnly := false
+	if known {
+		if ro, ok := found.(tool.ReadOnly); ok {
+			readOnly = ro.ReadOnly()
+		}
+	}
+	e.Sink.Emit(event.ToolDispatched{
+		TurnID:   e.TurnID,
+		CallID:   call.ID,
+		Name:     call.Name,
+		Args:     json.RawMessage(call.Arguments),
+		ReadOnly: readOnly,
+	})
+}
+
+// emitResult says the call finished. It carries the same refusal the transcript message does: a tool
+// reporting bad news reaches the frontend as an error with its words, and a broken tool reaches it as
+// an error too. A clean result reaches it as output and nothing else.
+func (e Executor) emitResult(outcome ToolOutcome, emitMu *sync.Mutex) {
+	if e.Sink == nil {
+		return
+	}
+	emitMu.Lock()
+	defer emitMu.Unlock()
+	var err error
+	switch {
+	case outcome.Broken != nil:
+		err = outcome.Broken
+	case outcome.News != nil:
+		err = outcome.News
+	}
+	e.Sink.Emit(event.ToolResult{
+		CallID:     outcome.Call.ID,
+		Output:     outcome.Result.Visible,
+		Truncated:  outcome.Result.Truncated,
+		Err:        err,
+		DurationMs: 0,
+	})
 }
 
 // Messages turns an outcome into the transcript entries the model reads.
