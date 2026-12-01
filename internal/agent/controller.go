@@ -142,6 +142,12 @@ func (c *Controller) Run(ctx context.Context, input TurnInput) (TurnControl, err
 	if input.Text == "" && !hasModel(input.Model) {
 		return nil, errors.New("a turn needs something to answer")
 	}
+	// Refused rather than defaulted: a nil context is a caller bug, and substituting Background here
+	// would make the turn uncancellable in a way nothing would ever report. Checked before the lock is
+	// taken, so refusing cannot leave it held.
+	if ctx == nil {
+		return nil, errors.New("a turn needs a context")
+	}
 
 	// A second turn while one is running is refused rather than queued: the transcript is append-only
 	// and interleaving two writers into it would make the order of a conversation unanswerable.
@@ -159,11 +165,6 @@ func (c *Controller) Run(ctx context.Context, input TurnInput) (TurnControl, err
 	}
 	if input.Effort.IsSet() {
 		frozen.Effort = input.Effort
-	}
-	// Refused rather than defaulted: a nil context is a caller bug, and substituting Background here
-	// would make the turn uncancellable in a way nothing would ever report.
-	if ctx == nil {
-		return nil, errors.New("a turn needs a context")
 	}
 	turnCtx, cancel := context.WithCancel(ctx)
 	id := fmt.Sprintf("turn-%04d", c.nextTurn)

@@ -2,7 +2,7 @@
 
 Companion to [`TECHNICAL_DESIGN.md`](./TECHNICAL_DESIGN.md). This is the **file the GitHub project board is populated from**: one ticket per bullet, one epic per section, one milestone per group.
 
-**187 v1 tickets across 22 epics and 6 milestones**, plus a roadmap tier (§R1) that records every deferred subsystem with a stub ticket, so deferral is explicit rather than forgotten.
+**188 v1 tickets across 22 epics and 6 milestones**, plus a roadmap tier (§R1) that records every deferred subsystem with a stub ticket, so deferral is explicit rather than forgotten.
 
 ---
 
@@ -61,7 +61,7 @@ Within a milestone, work items are ordered by **what unblocks the most other tic
 | E1 | Project foundation, conventions and CI | M0 | 8 | — |
 | E2 | Configuration, paths and identity | M0 | 7 | E1 |
 | E3 | Provider layer: registry, wire kinds, streaming | M0 | 10 | E1, E2 |
-| E4 | Turn loop, events and the controller | M0 | 17 | E1, E2, E3 |
+| E4 | Turn loop, events and the controller | M0 | 18 | E1, E2, E3 |
 | E5 | Tool framework and the local toolbelt | M0–M1 | 14 | E2, E4 |
 | E6 | Permission engine | M1 | 8 | E2, E5 |
 | E7 | Sandbox and workspace trust | M1 | 7 | E2, E6 |
@@ -233,6 +233,10 @@ Within a milestone, work items are ordered by **what unblocks the most other tic
   - Found in the 2026-11-23 review: the recovery record and the policy block are appended after the person's input, so the last thing the model reads is host bookkeeping.
   - AC: host-authored blocks for a turn come before the person's input (or share its message, clearly marked), so the input is the final content of the request.
   - AC: the order is written in TDD §6.5 and asserted by a controller test on the request the provider receives.
+- **E4-T18 · A refused turn leaves the controller usable** — `size:S` · deps: `E4-T2` · labels: `type:fix`, `area:agent`, `milestone:m0`
+  - Found while reviewing E9-T12: `Controller.Run` refuses a nil context after taking its lock and returns without releasing it, so the next call that needs the lock blocks forever. No caller passes nil today.
+  - AC: every refusal in `Run` leaves the lock released, and a test runs a turn after a refused nil context and sees it finish.
+  - AC: a refused turn takes no turn number.
 
 ### E5 · Tool framework and the local toolbelt — M0–M1
 
