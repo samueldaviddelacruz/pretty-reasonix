@@ -124,15 +124,15 @@ func (r *Reducer) Apply(e event.Event) {
 		r.append(Row{ID: typed.TurnID + "/you", Kind: RowUser, Text: typed.Input, Settled: true})
 
 	case event.ReasoningDelta:
-		// Keyed by the turn, not the item: the engine gives one item id to a whole round, so reasoning and answer would
-		// otherwise share a row — and that row is foldable, so folding the thinking would fold away the answer.
-		row := r.item(reasonKey(typed.TurnID))
+		// Keyed by the round's item id, with its own suffix from the answer: a round's reasoning and its answer are
+		// two rows, and folding the thinking must fold only the thinking.
+		row := r.item(typed.ItemID + "/reasoning")
 		row.Foldable, row.Folded = true, true
 		row.Text += normalise(typed.Text)
 		row.Settled = false
 
 	case event.TextDelta:
-		row := r.item(answerKey(typed.TurnID))
+		row := r.item(typed.ItemID + "/say")
 		row.Text += normalise(typed.Text)
 		_, live := settledPrefix(row.Text)
 		row.Settled = live == ""
@@ -147,9 +147,12 @@ func (r *Reducer) Apply(e event.Event) {
 			return
 		}
 		// The same key the deltas used, which is what makes a commit *correct* a streamed answer rather than printing a
-		// second one. The engine's commit carries a different id from its deltas, so keying on that id would append a
-		// duplicate row and leave the preview uncorrected.
-		row := r.item(answerKey(typed.TurnID))
+		// second one. The engine now gives a round one item id for its deltas and its commit, so they match.
+		if typed.Message.Content == "" && !r.hasLiveRow(typed.ItemID+"/say") {
+			// A round that produced no text adds no answer row: a blank row on screen is a lie about what the model did.
+			return
+		}
+		row := r.item(typed.ItemID + "/say")
 		if typed.Message.Content != "" {
 			row.Text = normalise(typed.Message.Content)
 		}
@@ -240,7 +243,13 @@ func (r *Reducer) append(row Row) int {
 	return index
 }
 
-// item finds or creates a turn-keyed row, and returns a pointer to it.
+// hasLiveRow reports whether an item row already exists.
+func (r *Reducer) hasLiveRow(key string) bool {
+	_, found := r.byItem[key]
+	return found
+}
+
+// item finds or creates an item-keyed row, and returns a pointer to it.
 //
 // A pointer rather than an index: every caller mutates what it gets, and an index would go stale the moment an append
 // reallocated the slice.
@@ -259,10 +268,6 @@ func (r *Reducer) item(key string) *Row {
 // character overwrites the line. It also makes the settled rule work, because a CRLF answer contains no blank line for it
 // to find.
 func normalise(text string) string { return strings.ReplaceAll(text, "\r\n", "\n") }
-
-// answerKey and reasonKey name the two rows a turn grows.
-func answerKey(turnID string) string { return turnID + "/say" }
-func reasonKey(turnID string) string { return turnID + "/reasoning" }
 
 // callRow finds or creates the row a tool call owns.
 func (r *Reducer) callRow(callID, turnID, name string) *Row {
