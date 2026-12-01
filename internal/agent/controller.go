@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"sync"
 
 	"pretty-reasonix/internal/contract/event"
@@ -57,6 +59,9 @@ type Controller struct {
 	policy  Policy
 	pending *Recovery
 	current *turn
+	// nextTurn is the id this controller will hand out next. A resumed session seeds it from the
+	// highest turn already in its log, so ids never repeat across a resume.
+	nextTurn uint64
 }
 
 // NewController wires a controller. Every field that a turn cannot run without is required: a
@@ -85,6 +90,7 @@ func NewController(d Deps) (*Controller, error) {
 		boundary:   d.Boundary,
 		maxSteps:   maxStepsOr(d.MaxSteps),
 		policy:     policy,
+		nextTurn:   nextTurnAfter(d.Transcript),
 	}, nil
 }
 
@@ -160,7 +166,9 @@ func (c *Controller) Run(ctx context.Context, input TurnInput) (TurnControl, err
 		return nil, errors.New("a turn needs a context")
 	}
 	turnCtx, cancel := context.WithCancel(ctx)
-	running := &turn{id: nextTurnID(), done: make(chan struct{}), cancel: cancel}
+	id := fmt.Sprintf("turn-%04d", c.nextTurn)
+	c.nextTurn++
+	running := &turn{id: id, done: make(chan struct{}), cancel: cancel}
 	c.current = running
 	c.mu.Unlock()
 
@@ -219,8 +227,8 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 	// The turn is a loop: a round, then whatever tools it asked for, then another round. One round would
 	// answer the first question and ignore every tool call inside the answer, which is what this ticket
 	// exists to fix — the tools and the executor both worked and nothing joined them.
-	for range c.maxSteps {
-		round, err := c.Round(ctx, running.id, policy)
+	for roundNum := 1; roundNum <= c.maxSteps; roundNum++ {
+		round, err := c.Round(ctx, running.id, policy, roundNum)
 		if err != nil {
 			c.endWithError(running, input, round, err)
 			return
@@ -231,7 +239,7 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 		}
 
 		outcome := Executor{Registry: c.registry, Boundary: c.boundary}.Run(ctx, PlanBatch(round.Calls, c.registry))
-		for _, message := range outcome.Messages(running.id) {
+		for _, message := range outcome.Messages(running.id, roundNum) {
 			c.transcript.Append(message)
 		}
 		for _, result := range outcome.Results {
@@ -329,16 +337,20 @@ func (c *Controller) Answer(callID string, _ event.Decision) error {
 // hasModel reports whether a model was resolved, since a zero Model runs against nothing.
 func hasModel(m model.Model) bool { return m.Name != "" }
 
-// turnID is monotonic per process, which is all the ordering an in-memory transcript needs. A resumed
-// session takes its ids from the log instead (E9-T3).
-var (
-	turnIDMu  sync.Mutex
-	turnIDSeq uint64
-)
-
-func nextTurnID() string {
-	turnIDMu.Lock()
-	defer turnIDMu.Unlock()
-	turnIDSeq++
-	return fmt.Sprintf("turn-%04d", turnIDSeq)
+// nextTurnAfter reads the highest turn id already in the transcript, so a resumed session continues
+// where its log stopped rather than repeating ids it already wrote. A session with no turns starts at one.
+func nextTurnAfter(transcript *session.Transcript) uint64 {
+	var highest uint64
+	for _, message := range transcript.All() {
+		match := turnIDPattern.FindStringSubmatch(message.ID)
+		if match == nil {
+			continue
+		}
+		if n, err := strconv.ParseUint(match[1], 10, 64); err == nil && n > highest {
+			highest = n
+		}
+	}
+	return highest + 1
 }
+
+var turnIDPattern = regexp.MustCompile(`^turn-([0-9]+)/`)

@@ -186,7 +186,7 @@ func (e Executor) runOne(ctx context.Context, call provider.ToolCall) ToolOutcom
 // One path, so the two failure kinds cannot drift into two shapes: a broken tool says so in the text the model
 // sees rather than ending the turn, because a model that is told "that tool is broken" can choose another and a
 // turn that ended cannot.
-func (o Outcome) Messages(turnID string) []session.Message {
+func (o Outcome) Messages(turnID string, roundNum int) []session.Message {
 	messages := make([]session.Message, 0, len(o.Results))
 	for index, result := range o.Results {
 		content := result.Result.Visible
@@ -201,7 +201,7 @@ func (o Outcome) Messages(turnID string) []session.Message {
 			content += "\n(output truncated)"
 		}
 		messages = append(messages, session.Message{
-			ID:         fmt.Sprintf("%s/tool-%02d", turnID, index),
+			ID:         fmt.Sprintf("%s/r%d/tool-%02d", turnID, roundNum, index),
 			Role:       provider.RoleTool,
 			Content:    content,
 			RawContent: content,

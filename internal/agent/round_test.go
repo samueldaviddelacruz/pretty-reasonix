@@ -83,7 +83,7 @@ func roundController(t *testing.T, p provider.Provider, sink event.Sink) *agent.
 
 // oneRound runs a single round under the controller's policy, which is what the turn would have frozen.
 func oneRound(c *agent.Controller) (agent.Round, error) {
-	return c.Round(context.Background(), "turn-1", c.Policy())
+	return c.Round(context.Background(), "turn-1", c.Policy(), 1)
 }
 
 // TestATextRoundEmitsDeltasAsTheyArriveAndCommitsOnce is E4-T4's second criterion in its plain form: a

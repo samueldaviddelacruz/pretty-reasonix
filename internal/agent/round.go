@@ -31,6 +31,8 @@ type Round struct {
 }
 
 // Round runs one model round: build the request once, stream it, fold the answer into the transcript.
+// roundNum is the 1-based round within the turn, and is what the transcript entry's id carries so that
+// two rounds of one turn never share an id.
 //
 // The request is built once and reused for a retry, which is the session's first criterion stated as
 // code. Rebuilding on retry would let the retry answer a different question — a transcript that grew, a
@@ -40,7 +42,7 @@ type Round struct {
 // every round of it runs under that copy. Reading the controller's live policy here meant a SetPolicy during
 // round 1's tools changed round 2's temperature, effort and output cap, while the policy block the model had
 // already read still described the old ones.
-func (c *Controller) Round(ctx context.Context, turnID string, policy Policy) (Round, error) {
+func (c *Controller) Round(ctx context.Context, turnID string, policy Policy, roundNum int) (Round, error) {
 	if ctx == nil {
 		return Round{}, errors.New("a round needs a context")
 	}
@@ -74,7 +76,7 @@ func (c *Controller) Round(ctx context.Context, turnID string, policy Policy) (R
 		}
 	}
 
-	round.Committed = c.commit(turnID, round, itemID)
+	round.Committed = c.commit(turnID, round, itemID, roundNum)
 	return round, nil
 }
 
@@ -164,15 +166,15 @@ func (r Round) Progress() []string {
 // An empty answer is not recorded: a model that said nothing and called nothing produced nothing, and an
 // empty assistant turn in the record would be a row the UI renders and the next request re-sends for no
 // reason.
-func (c *Controller) commit(turnID string, round Round, itemID string) string {
+func (c *Controller) commit(turnID string, round Round, itemID string, roundNum int) string {
 	if round.Text == "" && round.Reasoning == "" && len(round.Calls) == 0 {
 		if round.Usage != (provider.Usage{}) {
 			c.sink.Emit(event.UsageReported{TurnID: turnID, Usage: round.Usage})
 		}
 		return ""
 	}
-	// The transcript entry keeps its turn-scoped id (E9-T12 owns that); only the event carries the round's item id.
-	committedID := turnID + "/assistant"
+	// The entry carries the round so that two rounds of one turn cannot share an id; the event keeps the item id.
+	committedID := fmt.Sprintf("%s/r%d/assistant", turnID, roundNum)
 	c.transcript.Append(session.Message{
 		ID:        committedID,
 		Role:      provider.RoleAssistant,
@@ -207,8 +209,8 @@ func digestOf(request provider.Request) (string, error) {
 	return fmt.Sprintf("%016x", hash), nil
 }
 
-// nextItemID names one assistant item. Monotonic per process, like the turn ids, because an in-memory
-// transcript only needs order; a resumed session takes its ids from the log (E9-T3).
+// nextItemID names one assistant item. Monotonic per process, because an in-memory transcript only needs
+// order; it is not a transcript id and does not appear in one.
 var (
 	itemIDMu  sync.Mutex
 	itemIDSeq uint64
