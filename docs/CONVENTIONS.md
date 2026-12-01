@@ -76,10 +76,14 @@ git config core.hooksPath .githooks
 ```
 
 It is deliberately **only** formatting. CI is the gate — `make lint`,
-`go test -race ./...` on two platforms, the cross-compile matrix — and a hook
+`go test -race ./...` on Linux, the cross-compile matrix — and a hook
 that duplicated all of it would slow every commit for feedback you get a minute
 later anyway. Unformatted code is the one failure that is cheap to catch here and
 merely irritating to learn about from a red build.
+
+CI does not run on macOS, because its hosted runners queue for too long. Run
+`go test -race ./...` on a Mac before merging a change whose behaviour could
+differ there: paths, terminals, processes, signals and the sandbox.
 
 Nothing in `.githooks/` runs unless you enable it. Disable it with
 `git config --unset core.hooksPath`.

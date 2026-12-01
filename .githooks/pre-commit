@@ -5,7 +5,7 @@
 #   git config --unset core.hooksPath       # disable
 #
 # Deliberately only formatting. CI is the gate (.github/workflows/ci.yml runs
-# `make lint`, the race detector over the unit tier on two platforms, and the
+# `make lint`, the race detector over the unit tier on Linux, and the
 # cross-compile matrix); a hook that repeated all of it would slow every commit
 # for feedback you get a minute later anyway. Unformatted code is the one failure
 # that is cheap to catch here and merely irritating to learn about from a red
