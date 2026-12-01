@@ -59,8 +59,8 @@ type Controller struct {
 	policy  Policy
 	pending *Recovery
 	current *turn
-	// nextTurn is the id this controller will hand out next. A resumed session seeds it from the
-	// highest turn already in its log, so ids never repeat across a resume.
+	// nextTurn is the number of the next turn, guarded by mu. A resumed session seeds it from the highest turn
+	// already in its log, so ids never repeat across a resume.
 	nextTurn uint64
 }
 
@@ -337,6 +337,9 @@ func (c *Controller) Answer(callID string, _ event.Decision) error {
 // hasModel reports whether a model was resolved, since a zero Model runs against nothing.
 func hasModel(m model.Model) bool { return m.Name != "" }
 
+// turnIDPattern finds the turn number in a message id. Other ids are left alone: a log may hold messages no turn wrote.
+var turnIDPattern = regexp.MustCompile(`^turn-([0-9]+)/`)
+
 // nextTurnAfter reads the highest turn id already in the transcript, so a resumed session continues
 // where its log stopped rather than repeating ids it already wrote. A session with no turns starts at one.
 func nextTurnAfter(transcript *session.Transcript) uint64 {
@@ -352,5 +355,3 @@ func nextTurnAfter(transcript *session.Transcript) uint64 {
 	}
 	return highest + 1
 }
-
-var turnIDPattern = regexp.MustCompile(`^turn-([0-9]+)/`)

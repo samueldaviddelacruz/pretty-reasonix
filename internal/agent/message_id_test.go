@@ -117,19 +117,6 @@ func TestAResumedSessionStartsAfterTheHighestTurnInItsLog(t *testing.T) {
 	}
 	<-control.Done()
 
-	ids := make([]string, 0, len(c2.Messages()))
-	for _, m := range c2.Messages() {
-		ids = append(ids, m.ID)
-	}
-	for _, id := range ids {
-		if strings.HasPrefix(id, "turn-0001/") || strings.HasPrefix(id, "turn-0002/") {
-			continue
-		}
-		if strings.HasPrefix(id, "turn-0003/") {
-			continue
-		}
-		t.Errorf("unexpected id %q", id)
-	}
 	var inputIDs []string
 	for _, m := range c2.Messages() {
 		if strings.HasSuffix(m.ID, "/input") {
@@ -285,5 +272,46 @@ func TestAResumedSessionNeverRepeatsAMessageID(t *testing.T) {
 			t.Errorf("duplicate id %q", m.ID)
 		}
 		seen[m.ID] = true
+	}
+}
+
+// TestTheNextTurnFollowsTheHighestNumberInTheLog: the seed is the highest number, not the last one written, not a count,
+// and not the greatest string, which puts turn-9999 after turn-10000. Ids no turn wrote are ignored.
+func TestTheNextTurnFollowsTheHighestNumberInTheLog(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		ids  []string
+		want string
+	}{
+		"not the last":            {[]string{"turn-0007/input", "turn-0003/input"}, "turn-0008/input"},
+		"not a count":             {[]string{"turn-0041/assistant"}, "turn-0042/input"},
+		"a number, not a string":  {[]string{"turn-10000/input", "turn-9999/input"}, "turn-10001/input"},
+		"ids no turn wrote":       {[]string{"", "u1", "turn-abc/input", "note/turn-0900", "turn-0002/r1/tool-09"}, "turn-0003/input"},
+		"a session with no turns": {nil, "turn-0001/input"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			transcript := &session.Transcript{}
+			for _, id := range tc.ids {
+				transcript.Append(session.Message{ID: id, Role: provider.RoleUser, Content: "earlier"})
+			}
+			c, err := agent.NewController(agent.Deps{
+				Provider:   &scriptedProvider{answers: [][]provider.Chunk{textAnswer("answer")}},
+				Transcript: transcript,
+				Sink:       &recorder{},
+				Policy:     agent.Policy{Model: model.Model{Provider: "scripted", Name: "m"}},
+			})
+			if err != nil {
+				t.Fatalf("NewController: %v", err)
+			}
+			control, err := c.Run(context.Background(), agent.TurnInput{Text: "go"})
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			<-control.Done()
+			if got := c.Messages()[len(tc.ids)].ID; got != tc.want {
+				t.Errorf("the turn began with %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
