@@ -50,8 +50,8 @@ var mutants = []mutant{
 		name:     "a turn runs one round instead of looping",
 		pkg:      "internal/agent",
 		source:   "internal/agent/controller.go",
-		old:      "for range c.maxSteps {",
-		new:      "for range 1 {",
+		old:      "roundNum <= c.maxSteps; roundNum++ {",
+		new:      "roundNum <= 1; roundNum++ {",
 		mustFail: "TestATurnRunsTheToolAndGoesAroundAgain",
 	},
 	{
