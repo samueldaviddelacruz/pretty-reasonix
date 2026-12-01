@@ -3,12 +3,15 @@ package session_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,26 +107,26 @@ func TestASecondWriterIsRefusedBeforeItWritesAnything(t *testing.T) {
 
 	_, _, err := session.LoadPersistent(layout)
 	if !errors.Is(err, session.ErrSessionInUse) {
-		t.Fatalf("R1 violated: a second writer got %v, want ErrSessionInUse", err)
+		t.Fatalf("a second writer got %v, want ErrSessionInUse", err)
 	}
 	inUse, ok := errors.AsType[*session.InUseError](err)
 	if !ok {
-		t.Fatalf("R1 violated: the error is %T, want *InUseError", err)
+		t.Fatalf("the error is %T, want *InUseError", err)
 	}
 	if inUse.ID != "sess" || inUse.Holder.PID != first.Process.Pid {
-		t.Errorf("R1 violated: the error names %q held by %d, want sess held by %d", inUse.ID, inUse.Holder.PID, first.Process.Pid)
+		t.Errorf("the error names %q held by %d, want sess held by %d", inUse.ID, inUse.Holder.PID, first.Process.Pid)
 	}
 	for _, want := range []string{"sess", strconv.Itoa(first.Process.Pid), "--copy"} {
 		if !strings.Contains(err.Error(), want) {
-			t.Errorf("R1 violated: the message %q does not mention %s", err, want)
+			t.Errorf("the message %q does not mention %s", err, want)
 		}
 	}
 	after, readErr := os.ReadFile(layout.Events)
 	if readErr != nil || string(after) != string(log) {
-		t.Errorf("R2 violated: the refused writer changed the log (%v)", readErr)
+		t.Errorf("the refused writer changed the log (%v)", readErr)
 	}
 	if _, statErr := os.Stat(layout.Events + ".damaged"); statErr == nil {
-		t.Error("R2 violated: the refused writer salvaged the holder's log")
+		t.Error("the refused writer salvaged the holder's log")
 	}
 }
 
@@ -140,13 +143,13 @@ func TestADeadHoldersLeaseIsReclaimedWithANotice(t *testing.T) {
 
 	transcript, recovered, err := session.LoadPersistent(layout)
 	if err != nil {
-		t.Fatalf("R3 violated: a dead process still holds the session: %v", err)
+		t.Fatalf("a dead process still holds the session: %v", err)
 	}
 	if recovered.Reclaimed == nil || recovered.Reclaimed.PID != dead.Process.Pid {
-		t.Fatalf("R3 violated: Reclaimed is %+v, want process %d", recovered.Reclaimed, dead.Process.Pid)
+		t.Fatalf("Reclaimed is %+v, want process %d", recovered.Reclaimed, dead.Process.Pid)
 	}
 	if !strings.Contains(recovered.Notice(), strconv.Itoa(dead.Process.Pid)) {
-		t.Errorf("R3 violated: the notice %q does not name process %d", recovered.Notice(), dead.Process.Pid)
+		t.Errorf("the notice %q does not name process %d", recovered.Notice(), dead.Process.Pid)
 	}
 	if closeErr := transcript.Close(); closeErr != nil {
 		t.Fatalf("Close: %v", closeErr)
@@ -160,10 +163,10 @@ func TestACleanCloseLeavesNothingToReclaim(t *testing.T) {
 	for range 2 {
 		transcript, recovered, err := session.LoadPersistent(layout)
 		if err != nil {
-			t.Fatalf("R4 violated: a closed session could not be opened: %v", err)
+			t.Fatalf("a closed session could not be opened: %v", err)
 		}
 		if recovered.Reclaimed != nil || recovered.Notice() != "" {
-			t.Errorf("R4 violated: reclaimed %+v, notice %q after a clean close", recovered.Reclaimed, recovered.Notice())
+			t.Errorf("reclaimed %+v, notice %q after a clean close", recovered.Reclaimed, recovered.Notice())
 		}
 		if closeErr := transcript.Close(); closeErr != nil {
 			t.Fatalf("Close: %v", closeErr)
@@ -180,7 +183,7 @@ func TestANewSessionIsHeldToo(t *testing.T) {
 		t.Fatalf("NewPersistent: %v", err)
 	}
 	if _, _, loadErr := session.LoadPersistent(layout); !errors.Is(loadErr, session.ErrSessionInUse) {
-		t.Errorf("R1 violated: a session being written was opened again: %v", loadErr)
+		t.Errorf("a session being written was opened again: %v", loadErr)
 	}
 	if closeErr := transcript.Close(); closeErr != nil {
 		t.Fatalf("Close: %v", closeErr)
@@ -208,10 +211,10 @@ func TestAFailedOpenHoldsNothing(t *testing.T) {
 
 	transcript, recovered, err := session.LoadPersistent(layout)
 	if err != nil {
-		t.Fatalf("R5 violated: a failed open kept the lease: %v", err)
+		t.Fatalf("a failed open kept the lease: %v", err)
 	}
 	if recovered.Reclaimed != nil {
-		t.Errorf("R5 violated: a failed open looked like a death: %+v", recovered.Reclaimed)
+		t.Errorf("a failed open looked like a death: %+v", recovered.Reclaimed)
 	}
 	if closeErr := transcript.Close(); closeErr != nil {
 		t.Fatalf("Close: %v", closeErr)
@@ -230,13 +233,173 @@ func TestAHeldSessionCanBeCopied(t *testing.T) {
 
 	copied, err := session.Copy(layout, "copy", time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC))
 	if err != nil {
-		t.Fatalf("R6 violated: a held session could not be copied: %v", err)
+		t.Fatalf("a held session could not be copied: %v", err)
 	}
 	transcript, _, err := session.LoadPersistent(copied)
 	if err != nil {
-		t.Fatalf("R6 violated: the copy could not be opened: %v", err)
+		t.Fatalf("the copy could not be opened: %v", err)
 	}
 	if closeErr := transcript.Close(); closeErr != nil {
 		t.Fatalf("Close: %v", closeErr)
 	}
+}
+
+// TestANewSessionMakesItsDirectory: the lock is the first file of a new session, so it is the one that meets a directory
+// that does not exist yet.
+func TestANewSessionMakesItsDirectory(t *testing.T) {
+	t.Parallel()
+	transcript, err := session.NewPersistent(session.NewLayout(filepath.Join(t.TempDir(), "home", "sessions"), "sess"))
+	if err != nil {
+		t.Fatalf("NewPersistent: %v", err)
+	}
+	if closeErr := transcript.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+}
+
+// TestOneOfManyWritersWins, whoever asks first.
+func TestOneOfManyWritersWins(t *testing.T) {
+	t.Parallel()
+	_, layout := closedSession(t)
+	const writers = 20
+	opened := make(chan *session.Transcript, writers)
+	var group sync.WaitGroup
+	for range writers {
+		group.Go(func() {
+			transcript, _, err := session.LoadPersistent(layout)
+			if err == nil {
+				opened <- transcript
+			} else if !errors.Is(err, session.ErrSessionInUse) {
+				t.Errorf("a refused writer got %v", err)
+			}
+		})
+	}
+	group.Wait()
+	if got := len(opened); got != 1 {
+		t.Fatalf("%d of %d writers opened the session, want one", got, writers)
+	}
+	_ = (<-opened).Close()
+}
+
+// TestTheLockFileNamesOneHolder: longer contents from a dead holder must not show through, a refused open must not touch
+// them, and a clean close empties a file that stays.
+func TestTheLockFileNamesOneHolder(t *testing.T) {
+	t.Parallel()
+	_, layout := closedSession(t)
+	dead := `{"pid":77,"host":"` + strings.Repeat("h", 300) + `"}`
+	if err := os.WriteFile(layout.Lock, []byte(dead), session.ModeTranscript); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	transcript, _, err := session.LoadPersistent(layout)
+	if err != nil {
+		t.Fatalf("LoadPersistent: %v", err)
+	}
+	if _, _, refused := session.LoadPersistent(layout); !errors.Is(refused, session.ErrSessionInUse) {
+		t.Fatalf("a held session was opened again: %v", refused)
+	}
+
+	body, err := os.ReadFile(layout.Lock)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var named session.Holder
+	if decodeErr := json.Unmarshal(body, &named); decodeErr != nil || named.PID != os.Getpid() {
+		t.Errorf("the lock file holds %q, want this process and nothing else (%v)", body, decodeErr)
+	}
+	if closeErr := transcript.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+	info, err := os.Stat(layout.Lock)
+	if err != nil {
+		t.Fatalf("a closed session's lock file is gone: %v", err)
+	}
+	if info.Size() != 0 || info.Mode().Perm() != session.ModeTranscript {
+		t.Errorf("after a close the lock file is %d bytes with mode %v", info.Size(), info.Mode())
+	}
+}
+
+// TestContentsThatNameNobodyAreStillAHolder: whatever is in the file, a lock that is held is held, and one that is not was
+// left by somebody.
+func TestContentsThatNameNobodyAreStillAHolder(t *testing.T) {
+	t.Parallel()
+	for _, contents := range []string{"garbage", `{"pid":`, " "} {
+		_, layout := closedSession(t)
+		if err := os.WriteFile(layout.Lock, []byte(contents), session.ModeTranscript); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		transcript, recovered, err := session.LoadPersistent(layout)
+		if err != nil {
+			t.Fatalf("%q: LoadPersistent: %v", contents, err)
+		}
+		if recovered.Reclaimed == nil || *recovered.Reclaimed != (session.Holder{}) {
+			t.Errorf("%q: Reclaimed is %+v, want a holder nobody can name", contents, recovered.Reclaimed)
+		}
+		if writeErr := os.WriteFile(layout.Lock, []byte(contents), session.ModeTranscript); writeErr != nil {
+			t.Fatalf("WriteFile: %v", writeErr)
+		}
+		if _, _, refused := session.LoadPersistent(layout); !errors.Is(refused, session.ErrSessionInUse) {
+			t.Errorf("%q: a held session was opened again: %v", contents, refused)
+		}
+		if closeErr := transcript.Close(); closeErr != nil {
+			t.Fatalf("Close: %v", closeErr)
+		}
+	}
+}
+
+// TestASecondCloseLeavesTheNextHolderAlone: a deferred safety net runs after somebody else may have opened the session.
+func TestASecondCloseLeavesTheNextHolderAlone(t *testing.T) {
+	t.Parallel()
+	_, layout := closedSession(t)
+	first, _, err := session.LoadPersistent(layout)
+	if err != nil {
+		t.Fatalf("LoadPersistent: %v", err)
+	}
+	if closeErr := first.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+	second, _, err := session.LoadPersistent(layout)
+	if err != nil {
+		t.Fatalf("LoadPersistent: %v", err)
+	}
+	defer func() { _ = second.Close() }()
+
+	if closeErr := first.Close(); closeErr != nil {
+		t.Errorf("a second Close returned %v", closeErr)
+	}
+	_, _, refused := session.LoadPersistent(layout)
+	inUse, ok := errors.AsType[*session.InUseError](refused)
+	if !ok || inUse.Holder.PID != os.Getpid() {
+		t.Errorf("after a second Close of the first handle the session is %v, want it held by this process", refused)
+	}
+}
+
+// TestAClosedSessionIsFreeWhileAChildIsStarting: a child shares this process's open files until it execs, so a lease that
+// was only closed would stay held for as long as that takes.
+func TestAClosedSessionIsFreeWhileAChildIsStarting(t *testing.T) {
+	t.Parallel()
+	_, layout := closedSession(t)
+	stop := make(chan struct{})
+	var group sync.WaitGroup
+	for range 4 {
+		group.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = exec.CommandContext(context.Background(), os.Args[0], "-test.run=^$").Run()
+				}
+			}
+		})
+	}
+	for range 200 {
+		transcript, _, err := session.LoadPersistent(layout)
+		if err != nil {
+			t.Errorf("a closed session could not be opened: %v", err)
+			break
+		}
+		_ = transcript.Close()
+	}
+	close(stop)
+	group.Wait()
 }

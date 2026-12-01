@@ -180,7 +180,7 @@ func TestChoosingASessionWritesNothing(t *testing.T) {
 			}
 			after, err := os.ReadFile(layout.Events)
 			if err != nil || string(after) != torn {
-				t.Errorf("R2 violated: choosing the session changed its log (%v)", err)
+				t.Errorf("choosing the session changed its log (%v)", err)
 			}
 		})
 	}
@@ -197,7 +197,7 @@ func TestARefusedRunOpensNothing(t *testing.T) {
 		t.Fatalf("openTranscript: %v", err)
 	}
 	if _, _, secondErr := openTranscript(layout, true); !errors.Is(secondErr, session.ErrSessionInUse) {
-		t.Errorf("R1 violated: a second run opened the session: %v", secondErr)
+		t.Errorf("a second run opened the session: %v", secondErr)
 	}
 	if closeErr := first.Close(); closeErr != nil {
 		t.Fatalf("Close: %v", closeErr)
@@ -216,7 +216,7 @@ func TestARefusedRunOpensNothing(t *testing.T) {
 		t.Fatalf("openTranscript: %v", err)
 	}
 	if recovered.Dropped == 0 {
-		t.Error("R7 violated: what the open had to set aside was not handed back")
+		t.Error("what the open had to set aside was not handed back")
 	}
 	if closeErr := again.Close(); closeErr != nil {
 		t.Fatalf("Close: %v", closeErr)

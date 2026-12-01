@@ -1,26 +1,23 @@
 package session
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
-	"strings"
-	"syscall"
 )
 
-// ErrSessionInUse is returned when a session is already open somewhere — this process or another.
+// ErrSessionInUse reports a session that is already open for writing, in this process or another.
 var ErrSessionInUse = errors.New("the session is already in use")
 
-// Holder names who holds a session, as JSON in the lock file. Contents with no lock held mean the last holder died.
+// Holder is the process that has a session open for writing, as its lock file names it.
 type Holder struct {
 	PID  int    `json:"pid"`
 	Host string `json:"host"`
 }
 
-// String renders the holder for a person: `process 123 on name`, or `another process` when the PID is unknown.
+// String names a holder for a person.
 func (h Holder) String() string {
 	if h.PID == 0 {
 		return "another process"
@@ -28,116 +25,99 @@ func (h Holder) String() string {
 	return fmt.Sprintf("process %d on %s", h.PID, h.Host)
 }
 
-// InUseError is the refusal for a session that is open. It names the session and who holds it, and says what to do.
+// InUseError is a refused open. It carries the holder rather than only printing it, so a frontend can offer more than a
+// sentence.
 type InUseError struct {
 	ID     string
 	Holder Holder
 }
 
+// Error names the holder and the way past it, because the refusal is the only place a person meets either.
 func (e *InUseError) Error() string {
-	return fmt.Sprintf("session %s is in use by %s; start another with --copy", e.ID, e.Holder)
+	return fmt.Sprintf("session %s is open in %s; add --copy to continue from a copy of it", e.ID, e.Holder)
 }
 
-// Is reports whether target is ErrSessionInUse.
+// Is makes the error match ErrSessionInUse.
 func (*InUseError) Is(target error) bool { return target == ErrSessionInUse }
 
-// lease is an exclusive flock on a session's lock file, held as long as the session is open. The kernel drops it
-// when the process dies, so nothing has to guess whether a PID is alive.
-type lease struct {
-	file *os.File
-}
+// lease is the right to write a session: an exclusive lock on its lock file, kept as long as the session is open.
+//
+// A kernel lock rather than a file that exists or a PID that is alive: the kernel drops it when the process dies, so
+// nothing has to guess, and a PID that has been reused cannot look like a holder.
+type lease struct{ file *os.File }
 
-// release empties the lock file's contents while still holding the lock — no other holder may start a session
-// there first — then releases the lock and closes the descriptor. Closing alone is not enough: a child process
-// started by us shares the open file until it execs, and the kernel keeps the lock until the last copy is closed.
-func (l *lease) release() {
-	if l == nil || l.file == nil {
-		return
-	}
-	_ = l.file.Truncate(0)
-	_ = flock(l.file.Fd(), syscall.LOCK_UN)
-	_ = l.file.Close()
-	l.file = nil
-}
-
-// acquireLease takes the session's lease and returns the holder the lock file's contents name, or nil when the
-// file was empty. A held lease returns an *InUseError.
+// acquireLease takes a session's lease, and returns who held it and ended without closing it, or nil.
+//
+// The lock file's contents name the holder and are emptied on a clean release, so contents with no lock held mean the
+// last holder died. The file itself is never deleted: deleting one that is locked would let two processes lock two
+// different files with the same name.
 func acquireLease(layout Layout) (*lease, *Holder, error) {
-	file, err := os.OpenFile(layout.Lock, os.O_CREATE|os.O_RDWR, 0o600)
+	// The lock is the first file of a new session, so the directory may not exist yet.
+	if err := os.MkdirAll(layout.Dir, ModeDir); err != nil {
+		return nil, nil, fmt.Errorf("creating the session directory: %w", err)
+	}
+	// Not truncated: until the lock is held, the contents belong to whoever holds it.
+	file, err := os.OpenFile(layout.Lock, os.O_CREATE|os.O_RDWR, ModeTranscript)
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening the session lock: %w", err)
 	}
-	// EINTR is retried: an interrupted call is not a reason to refuse the session.
-	for {
-		err = flock(file.Fd(), syscall.LOCK_EX|syscall.LOCK_NB)
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		break
-	}
+	locked, err := tryLock(file)
 	if err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			// Refused: report who holds it without touching anything, including the lock file's contents.
-			holder := readHolder(layout.Lock)
-			_ = file.Close()
-			return nil, nil, &InUseError{ID: sessionID(layout), Holder: holder}
-		}
+		return nil, nil, errors.Join(fmt.Errorf("taking the session lock: %w", err), file.Close())
+	}
+	body, readErr := io.ReadAll(file)
+	if !locked {
+		// Refused whether or not the contents could be read: who holds it is a courtesy, that it is held is the answer.
 		_ = file.Close()
-		return nil, nil, fmt.Errorf("taking the session lock: %w", err)
+		return nil, nil, &InUseError{ID: idOf(layout), Holder: holderIn(body)}
 	}
 
-	// Contents with no lock held mean the last holder died: read them before overwriting them.
-	reclaimed := readHolderPointer(layout.Lock)
+	held := &lease{file: file}
+	if readErr != nil {
+		return nil, nil, errors.Join(fmt.Errorf("reading the session lock: %w", readErr), held.release())
+	}
+	if nameErr := held.name(); nameErr != nil {
+		return nil, nil, errors.Join(fmt.Errorf("naming the session's holder: %w", nameErr), held.release())
+	}
+	if len(body) == 0 {
+		return held, nil, nil
+	}
+	previous := holderIn(body)
+	return held, &previous, nil
+}
 
-	// Write our identity only once the lock is held.
+// name writes this process into the lock file, replacing whatever was there.
+func (l *lease) name() error {
+	// A host that cannot be named still leaves a PID worth knowing.
 	host, _ := os.Hostname()
 	body, err := json.Marshal(Holder{PID: os.Getpid(), Host: host})
 	if err != nil {
-		_ = flock(file.Fd(), syscall.LOCK_UN)
-		_ = file.Close()
-		return nil, nil, fmt.Errorf("naming the session holder: %w", err)
+		return err
 	}
-	if err := file.Truncate(0); err != nil {
-		_ = flock(file.Fd(), syscall.LOCK_UN)
-		_ = file.Close()
-		return nil, nil, fmt.Errorf("naming the session holder: %w", err)
+	// Emptied first, because a shorter name over a longer one would leave the end of the old one behind.
+	if truncateErr := l.file.Truncate(0); truncateErr != nil {
+		return truncateErr
 	}
-	if _, err := file.Write(append(body, '\n')); err != nil {
-		_ = flock(file.Fd(), syscall.LOCK_UN)
-		_ = file.Close()
-		return nil, nil, fmt.Errorf("naming the session holder: %w", err)
-	}
-	return &lease{file: file}, reclaimed, nil
+	_, err = l.file.WriteAt(body, 0)
+	return err
 }
 
-// readHolder reads the lock file's contents, returning a zero holder when they cannot be read.
-func readHolder(path string) Holder {
-	holder := readHolderPointer(path)
-	if holder == nil {
-		return Holder{}
+// release gives the lease back, once. The contents are emptied while the lock is still held, because afterwards they may
+// be somebody else's.
+func (l *lease) release() error {
+	if l == nil || l.file == nil {
+		return nil
 	}
-	return *holder
+	file := l.file
+	l.file = nil
+	return errors.Join(file.Truncate(0), unlock(file), file.Close())
 }
 
-// readHolderPointer returns a non-nil holder when the file has contents: the named holder, or a zero holder when
-// the contents cannot be read as one. Nil means the file was empty, i.e. nothing to reclaim.
-func readHolderPointer(path string) *Holder {
-	body, err := os.ReadFile(path) //nolint:gosec // G304: the path names the session's own lock file
-	if err != nil {
-		return nil
-	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return nil
-	}
+// holderIn reads a lock file's contents, or the zero holder when they do not name one.
+func holderIn(body []byte) Holder {
 	var holder Holder
 	if err := json.Unmarshal(body, &holder); err != nil {
-		return &Holder{}
+		return Holder{}
 	}
-	return &holder
-}
-
-// sessionID derives the session id from the lock file's name: `<id>.lock`.
-func sessionID(layout Layout) string {
-	base := filepath.Base(layout.Lock)
-	return strings.TrimSuffix(base, ".lock")
+	return holder
 }

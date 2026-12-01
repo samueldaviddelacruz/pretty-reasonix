@@ -45,7 +45,7 @@ type Recovered struct {
 func (r Recovered) Notice() string {
 	var parts []string
 	if r.Reclaimed != nil {
-		parts = append(parts, fmt.Sprintf("took over the session from %s", r.Reclaimed))
+		parts = append(parts, fmt.Sprintf("took over the session from %s, which ended without closing it", r.Reclaimed))
 	}
 	if r.Dropped > 0 {
 		parts = append(parts, fmt.Sprintf("set aside %d unreadable bytes at the end of the session, kept in %s",

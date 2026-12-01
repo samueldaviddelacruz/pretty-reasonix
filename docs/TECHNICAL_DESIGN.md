@@ -602,7 +602,7 @@ Append-only, versioned, single-writer. Ours, per D2 — but we keep the referenc
 
 `<id>.index.json` exists so the session picker can list sessions with preview, turn count, model and timestamps **without decoding any transcript** (U10). It is a cache: a mismatch against the log's digest is repaired, never trusted over the log.
 
-**Single writer.** A lease file is taken before a session is opened for writing; a second writer gets a typed error naming the holder, and `--copy` is the documented way to continue someone else's session without touching it.
+**Single writer.** A lease file is taken before a session is opened for writing; a second writer gets a typed error naming the holder, and `--copy` is the documented way to continue someone else's session without touching it. The lease is an exclusive `flock` on `<id>.lock`, taken before anything is read or salvaged, so the kernel drops it when its process dies. The file's contents name the holder and are emptied on a clean close: contents with no lock held mean the last holder died, and the next open says whose session it took over. The file is never deleted.
 
 **Crash repair.** The index records an in-flight turn (start index, start revision, start digest). On resume, an in-flight turn whose commit digest is absent is truncated back to the start; one whose commit *is* on disk is kept. Simple, and it never invents history.
 
