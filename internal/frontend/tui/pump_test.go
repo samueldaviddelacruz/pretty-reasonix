@@ -6,6 +6,7 @@ package tui
 import (
 	"bytes"
 	"context"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,68 @@ func TestALossIsCountedAndCarried(t *testing.T) {
 	}
 	if len(batch.Events) == 0 {
 		t.Error("a batch that reports a loss should also carry what survived it")
+	}
+}
+
+// TestATurnThatEndsBehindAFullBufferStopsTheSpinner is E10-T12 seen from the program: the burst that overflows the sink
+// is followed by the end of the turn, and a model fed what the pump sends must come out idle.
+func TestATurnThatEndsBehindAFullBufferStopsTheSpinner(t *testing.T) {
+	t.Parallel()
+	sink := event.NewChannelSink()
+	sink.Emit(event.TurnStarted{TurnID: "t1", Input: "q"})
+	for range event.SinkBufferSize * 2 {
+		sink.Emit(event.TextDelta{TurnID: "t1", ItemID: "i", Text: "x"})
+	}
+	sink.Emit(event.TurnDone{TurnID: "t1", Status: event.StatusDone})
+
+	batches, stop := collectInto(t, sink)
+	defer stop()
+
+	clock := &fakeClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
+	state := newModel(Options{Now: clock.Now})
+	state.Update(next(t, batches))
+	if state.animating {
+		t.Error("the turn ended behind a full buffer and the program still believes it is running")
+	}
+}
+
+// TestThePumpNeverSendsAnEmptyBatch: a wake-up whose events an earlier drain already took is not a reason to render.
+func TestThePumpNeverSendsAnEmptyBatch(t *testing.T) {
+	t.Parallel()
+	sink := event.NewChannelSink()
+	// A wake-up is pending, and what it announced is gone.
+	sink.Emit(event.TurnStarted{TurnID: "t1"})
+	sink.Drain()
+
+	batches, stop := collectInto(t, sink)
+	defer stop()
+	// The pump takes the stale wake-up before the next event exists. Without this wait the event can arrive first, and
+	// the stale wake-up is then about something.
+	for deadline := time.Now().Add(5 * time.Second); len(sink.Ready()) != 0; runtime.Gosched() {
+		if time.Now().After(deadline) {
+			t.Fatal("the pump never took the wake-up; this timeout is the subject")
+		}
+	}
+	sink.Emit(event.TurnStarted{TurnID: "t2"})
+
+	if batch := next(t, batches); len(batch.Events) == 0 {
+		t.Error("the pump sent a batch with nothing in it")
+	}
+}
+
+// TestACancelledPumpTakesNothing: with the context ended and a wake-up pending a select may pick either, so it is asked
+// many times.
+func TestACancelledPumpTakesNothing(t *testing.T) {
+	t.Parallel()
+	for range 200 {
+		sink := event.NewChannelSink()
+		sink.Emit(event.TurnStarted{TurnID: "t1"})
+		ctx, stop := context.WithCancel(context.Background())
+		stop()
+		newPump(sink, func(tea.Msg) { t.Error("a cancelled pump sent a batch") }).run(ctx)
+		if got := len(sink.Drain()); got != 1 {
+			t.Fatalf("a cancelled pump left %d events, want the one that was queued", got)
+		}
 	}
 }
 
