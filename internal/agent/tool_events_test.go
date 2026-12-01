@@ -132,7 +132,7 @@ func TestEachCallIsDispatchedBeforeItsResult(t *testing.T) {
 	}
 
 	// Dispatch strictly before result.
-	var dIdx, rIdx = -1, -1
+	dIdx, rIdx := -1, -1
 	for i, e := range events {
 		switch e.(type) {
 		case event.ToolDispatched:
