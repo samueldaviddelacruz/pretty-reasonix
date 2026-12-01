@@ -56,14 +56,14 @@ func TestOnlyCoalescibleEventsAreDropped(t *testing.T) {
 				}
 			}
 			if delivered == tc.droppable {
-				t.Errorf("R1 violated: behind a full queue, delivered is %v and droppable is %v", delivered, tc.droppable)
+				t.Errorf("behind a full queue, delivered is %v and droppable is %v", delivered, tc.droppable)
 			}
 			want := int64(0)
 			if tc.droppable {
 				want = 1
 			}
 			if got := sink.TotalDropped(); got != want {
-				t.Errorf("R1 violated: %d counted as lost, want %d", got, want)
+				t.Errorf("%d counted as lost, want %d", got, want)
 			}
 		})
 	}
@@ -80,18 +80,18 @@ func TestEventsArriveInTheOrderTheyWereEmitted(t *testing.T) {
 
 	events := sink.Drain()
 	if len(events) < event.SinkBufferSize+2 {
-		t.Fatalf("R2 violated: %d events, want the %d deltas, the commit and the end", len(events), event.SinkBufferSize)
+		t.Fatalf("%d events, want the %d deltas, the commit and the end", len(events), event.SinkBufferSize)
 	}
 	for i := range event.SinkBufferSize {
 		if delta, ok := events[i].(event.TextDelta); !ok || delta.Text != strconv.Itoa(i) {
-			t.Fatalf("R2 violated: event %d is %+v, want delta %d", i, events[i], i)
+			t.Fatalf("event %d is %+v, want delta %d", i, events[i], i)
 		}
 	}
 	if _, ok := events[event.SinkBufferSize].(event.MessageCommitted); !ok {
-		t.Errorf("R2 violated: %T follows the deltas, want the commit", events[event.SinkBufferSize])
+		t.Errorf("%T follows the deltas, want the commit", events[event.SinkBufferSize])
 	}
 	if _, ok := events[event.SinkBufferSize+1].(event.TurnDone); !ok {
-		t.Errorf("R2 violated: %T follows the commit, want the end of the turn", events[event.SinkBufferSize+1])
+		t.Errorf("%T follows the commit, want the end of the turn", events[event.SinkBufferSize+1])
 	}
 }
 
@@ -104,11 +104,11 @@ func TestADrainMakesRoomAgain(t *testing.T) {
 		sink.Emit(event.TextDelta{TurnID: "t"})
 	}
 	if got := sink.TotalDropped(); got != 0 {
-		t.Errorf("R3 violated: %d lost after a drain emptied the queue", got)
+		t.Errorf("%d lost after a drain emptied the queue", got)
 	}
 	sink.Emit(event.TextDelta{TurnID: "t"})
 	if got := sink.TotalDropped(); got != 1 {
-		t.Errorf("R3 violated: %d lost with one delta over the bound, want 1", got)
+		t.Errorf("%d lost with one delta over the bound, want 1", got)
 	}
 }
 
@@ -118,7 +118,7 @@ func TestAnEmptySinkDrainsToNothing(t *testing.T) {
 	sink := event.NewChannelSink()
 	for range 2 {
 		if events := sink.Drain(); len(events) != 0 {
-			t.Errorf("R4 violated: an empty sink drained to %+v", events)
+			t.Errorf("an empty sink drained to %+v", events)
 		}
 	}
 }
@@ -129,7 +129,7 @@ func TestReadyWakesAReader(t *testing.T) {
 	sink := event.NewChannelSink()
 	select {
 	case <-sink.Ready():
-		t.Fatal("R5 violated: a sink nothing was emitted to woke its reader")
+		t.Fatal("a sink nothing was emitted to woke its reader")
 	default:
 	}
 	for range 2 {
@@ -138,10 +138,23 @@ func TestReadyWakesAReader(t *testing.T) {
 		select {
 		case <-sink.Ready():
 		default:
-			t.Fatal("R5 violated: events are queued and the reader was not woken")
+			t.Fatal("events are queued and the reader was not woken")
 		}
 		if got := len(sink.Drain()); got != 2 {
-			t.Fatalf("R5 violated: the wake-up stood for %d events, want both", got)
+			t.Fatalf("the wake-up stood for %d events, want both", got)
 		}
+	}
+}
+
+// TestADrainedSliceIsTheCallers: what a drain returned must survive what is emitted after it.
+func TestADrainedSliceIsTheCallers(t *testing.T) {
+	t.Parallel()
+	sink := event.NewChannelSink()
+	sink.Emit(event.TurnStarted{TurnID: "first"})
+	first := sink.Drain()
+	sink.Emit(event.TurnStarted{TurnID: "second"})
+	sink.Drain()
+	if want := (event.TurnStarted{TurnID: "first"}); first[0] != want {
+		t.Errorf("a later emit changed a drained event to %+v", first[0])
 	}
 }

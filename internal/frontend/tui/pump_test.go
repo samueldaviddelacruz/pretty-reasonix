@@ -6,6 +6,7 @@ package tui
 import (
 	"bytes"
 	"context"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -105,7 +106,7 @@ func TestATurnThatEndsBehindAFullBufferStopsTheSpinner(t *testing.T) {
 	state := newModel(Options{Now: clock.Now})
 	state.Update(next(t, batches))
 	if state.animating {
-		t.Error("R1 violated: the turn ended behind a full buffer and the program still believes it is running")
+		t.Error("the turn ended behind a full buffer and the program still believes it is running")
 	}
 }
 
@@ -119,10 +120,33 @@ func TestThePumpNeverSendsAnEmptyBatch(t *testing.T) {
 
 	batches, stop := collectInto(t, sink)
 	defer stop()
+	// The pump takes the stale wake-up before the next event exists. Without this wait the event can arrive first, and
+	// the stale wake-up is then about something.
+	for deadline := time.Now().Add(5 * time.Second); len(sink.Ready()) != 0; runtime.Gosched() {
+		if time.Now().After(deadline) {
+			t.Fatal("the pump never took the wake-up; this timeout is the subject")
+		}
+	}
 	sink.Emit(event.TurnStarted{TurnID: "t2"})
 
 	if batch := next(t, batches); len(batch.Events) == 0 {
-		t.Error("R6 violated: the pump sent a batch with nothing in it")
+		t.Error("the pump sent a batch with nothing in it")
+	}
+}
+
+// TestACancelledPumpTakesNothing: with the context ended and a wake-up pending a select may pick either, so it is asked
+// many times.
+func TestACancelledPumpTakesNothing(t *testing.T) {
+	t.Parallel()
+	for range 200 {
+		sink := event.NewChannelSink()
+		sink.Emit(event.TurnStarted{TurnID: "t1"})
+		ctx, stop := context.WithCancel(context.Background())
+		stop()
+		newPump(sink, func(tea.Msg) { t.Error("a cancelled pump sent a batch") }).run(ctx)
+		if got := len(sink.Drain()); got != 1 {
+			t.Fatalf("a cancelled pump left %d events, want the one that was queued", got)
+		}
 	}
 }
 

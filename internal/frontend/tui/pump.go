@@ -25,8 +25,8 @@ type batchMsg struct {
 
 // pump drains a sink and hands the program one message per burst.
 //
-// It runs on its own goroutine, which is what keeps the engine from ever waiting on a renderer: the sink drops rather
-// than blocks, and this side catches up as fast as the program will take messages.
+// It runs on its own goroutine, which is what keeps the engine from ever waiting on a renderer: the sink queues or drops
+// rather than blocks, and this side catches up as fast as the program will take messages.
 type pump struct {
 	sink *event.ChannelSink
 	// send is the way in. A function rather than a *tea.Program so a test can collect what would have been sent
@@ -48,8 +48,14 @@ func (p *pump) run(ctx context.Context) {
 			return
 		case <-p.sink.Ready():
 		}
+		// Asked again, because a select with both ready picks either: a pump told to stop must not take one more batch
+		// from a sink its successor may already be draining.
+		if ctx.Err() != nil {
+			return
+		}
 		batch := p.sink.Drain()
 		if len(batch) == 0 {
+			// An earlier drain already took what this wake-up announced.
 			continue
 		}
 		p.send(batchMsg{Events: batch, Lost: p.sink.TotalDropped()})
