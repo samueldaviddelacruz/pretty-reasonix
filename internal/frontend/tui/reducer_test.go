@@ -5,6 +5,7 @@ package tui
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -274,6 +275,27 @@ func TestTheEngineRealIDsDoNotDuplicateTheAnswer(t *testing.T) {
 	}
 	if says[0].Text != "the whole answer" {
 		t.Errorf("the commit did not correct the row: %q", says[0].Text)
+	}
+}
+
+// TestARoundWithNoTextAddsNoAnswerRow: rows belong to rounds, so a round that only called tools or only reasoned would
+// otherwise leave its own blank answer row on the screen, one per round.
+func TestARoundWithNoTextAddsNoAnswerRow(t *testing.T) {
+	t.Parallel()
+	empty := provider.Message{Role: provider.RoleAssistant}
+	rows := applyAll(
+		event.MessageCommitted{TurnID: "t1", ItemID: "i1", Message: empty},
+		event.ToolResult{CallID: "c1", Output: "first"},
+		event.ReasoningDelta{TurnID: "t1", ItemID: "i2", Text: "thinking"},
+		event.MessageCommitted{TurnID: "t1", ItemID: "i2", Message: empty},
+		event.ToolResult{CallID: "c2", Output: "second"},
+	)
+	texts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		texts = append(texts, row.Text)
+	}
+	if want := []string{"first", "thinking", "second"}; !slices.Equal(texts, want) {
+		t.Errorf("rows are %q, want %q with no blank answer row", texts, want)
 	}
 }
 

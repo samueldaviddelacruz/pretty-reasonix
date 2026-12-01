@@ -171,7 +171,7 @@ func (c *Controller) commit(turnID string, round Round, itemID string) string {
 		}
 		return ""
 	}
-	// The transcript entry keeps its turn-scoped id (E9-T3 owns that); only the event carries the round's item id.
+	// The transcript entry keeps its turn-scoped id (E9-T12 owns that); only the event carries the round's item id.
 	committedID := turnID + "/assistant"
 	c.transcript.Append(session.Message{
 		ID:        committedID,

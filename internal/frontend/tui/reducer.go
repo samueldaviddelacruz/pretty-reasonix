@@ -148,7 +148,7 @@ func (r *Reducer) Apply(e event.Event) {
 		}
 		// The same key the deltas used, which is what makes a commit *correct* a streamed answer rather than printing a
 		// second one. The engine now gives a round one item id for its deltas and its commit, so they match.
-		if typed.Message.Content == "" && !r.hasLiveRow(typed.ItemID+"/say") {
+		if typed.Message.Content == "" && !r.hasRow(typed.ItemID+"/say") {
 			// A round that produced no text adds no answer row: a blank row on screen is a lie about what the model did.
 			return
 		}
@@ -243,8 +243,8 @@ func (r *Reducer) append(row Row) int {
 	return index
 }
 
-// hasLiveRow reports whether an item row already exists.
-func (r *Reducer) hasLiveRow(key string) bool {
+// hasRow reports whether an item row already exists.
+func (r *Reducer) hasRow(key string) bool {
 	_, found := r.byItem[key]
 	return found
 }
