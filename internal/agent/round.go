@@ -56,9 +56,13 @@ func (c *Controller) Round(ctx context.Context, turnID string, policy Policy) (R
 		return Round{}, err
 	}
 
+	// One item id for the whole round: every delta and the commit carry it, so a frontend can match them.
+	// The retry reuses it, because a replayed stream is the same round, not a new one.
+	itemID := nextItemID()
+
 	var round Round
 	for attempt := 1; ; attempt++ {
-		round, err = c.stream(ctx, turnID, request, digest)
+		round, err = c.stream(ctx, turnID, request, digest, itemID)
 		if err == nil {
 			break
 		}
@@ -70,7 +74,7 @@ func (c *Controller) Round(ctx context.Context, turnID string, policy Policy) (R
 		}
 	}
 
-	round.Committed = c.commit(turnID, round)
+	round.Committed = c.commit(turnID, round, itemID)
 	return round, nil
 }
 
@@ -94,12 +98,11 @@ func (c *Controller) buildRequest(policy Policy) (provider.Request, error) {
 
 // stream sends the frozen request and folds what comes back, emitting deltas as they arrive so a
 // frontend can render a token before the answer is finished.
-func (c *Controller) stream(ctx context.Context, turnID string, request provider.Request, digest string) (Round, error) {
+func (c *Controller) stream(ctx context.Context, turnID string, request provider.Request, digest string, itemID string) (Round, error) {
 	chunks, err := c.provider.Stream(ctx, request)
 	if err != nil {
 		return Round{}, err
 	}
-	itemID := nextItemID()
 
 	var round Round
 	for chunk := range chunks {
@@ -161,16 +164,17 @@ func (r Round) Progress() []string {
 // An empty answer is not recorded: a model that said nothing and called nothing produced nothing, and an
 // empty assistant turn in the record would be a row the UI renders and the next request re-sends for no
 // reason.
-func (c *Controller) commit(turnID string, round Round) string {
+func (c *Controller) commit(turnID string, round Round, itemID string) string {
 	if round.Text == "" && round.Reasoning == "" && len(round.Calls) == 0 {
 		if round.Usage != (provider.Usage{}) {
 			c.sink.Emit(event.UsageReported{TurnID: turnID, Usage: round.Usage})
 		}
 		return ""
 	}
-	itemID := turnID + "/assistant"
+	// The transcript entry keeps its turn-scoped id (E9-T12 owns that); only the event carries the round's item id.
+	committedID := turnID + "/assistant"
 	c.transcript.Append(session.Message{
-		ID:        itemID,
+		ID:        committedID,
 		Role:      provider.RoleAssistant,
 		Content:   round.Text,
 		ToolCalls: round.Calls,
@@ -183,7 +187,7 @@ func (c *Controller) commit(turnID string, round Round) string {
 	if round.Usage != (provider.Usage{}) {
 		c.sink.Emit(event.UsageReported{TurnID: turnID, Usage: round.Usage})
 	}
-	return itemID
+	return committedID
 }
 
 // digestOf renders a request's identity, so a retry can be shown to have sent the same thing rather than

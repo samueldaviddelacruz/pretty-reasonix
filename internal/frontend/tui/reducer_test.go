@@ -5,6 +5,7 @@ package tui
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -250,16 +251,16 @@ var errNoFile = errors.New("nope.txt: no such file or directory")
 // TestTheEngineRealIDsDoNotDuplicateTheAnswer is the regression review found, and the reason the earlier version of this
 // file passed while the real thing printed every answer twice.
 //
-// The engine streams deltas under one item id and commits under another (internal/agent/round.go), so a reducer keyed on
-// the engine's ids appends a second row and never corrects the first. These are the ids the engine actually emits.
+// The engine now gives a round one item id for its deltas and its commit (internal/agent/round.go), so a reducer keyed
+// on the engine's ids matches the commit to the row its deltas grew. These are the ids the engine actually emits.
 func TestTheEngineRealIDsDoNotDuplicateTheAnswer(t *testing.T) {
 	t.Parallel()
 	rows := applyAll(
 		event.TurnStarted{TurnID: "turn-0001", Input: "q"},
 		event.TextDelta{TurnID: "turn-0001", ItemID: "item-0001", Text: "a partial "},
 		event.TextDelta{TurnID: "turn-0001", ItemID: "item-0001", Text: "answer"},
-		// The commit names the assistant item differently, which is the whole trap.
-		event.MessageCommitted{TurnID: "turn-0001", ItemID: "turn-0001/assistant", Message: provider.Message{
+		// The commit carries the same id as the deltas, which is the whole point.
+		event.MessageCommitted{TurnID: "turn-0001", ItemID: "item-0001", Message: provider.Message{
 			Role: provider.RoleAssistant, Content: "the whole answer",
 		}},
 	)
@@ -274,6 +275,27 @@ func TestTheEngineRealIDsDoNotDuplicateTheAnswer(t *testing.T) {
 	}
 	if says[0].Text != "the whole answer" {
 		t.Errorf("the commit did not correct the row: %q", says[0].Text)
+	}
+}
+
+// TestARoundWithNoTextAddsNoAnswerRow: rows belong to rounds, so a round that only called tools or only reasoned would
+// otherwise leave its own blank answer row on the screen, one per round.
+func TestARoundWithNoTextAddsNoAnswerRow(t *testing.T) {
+	t.Parallel()
+	empty := provider.Message{Role: provider.RoleAssistant}
+	rows := applyAll(
+		event.MessageCommitted{TurnID: "t1", ItemID: "i1", Message: empty},
+		event.ToolResult{CallID: "c1", Output: "first"},
+		event.ReasoningDelta{TurnID: "t1", ItemID: "i2", Text: "thinking"},
+		event.MessageCommitted{TurnID: "t1", ItemID: "i2", Message: empty},
+		event.ToolResult{CallID: "c2", Output: "second"},
+	)
+	texts := make([]string, 0, len(rows))
+	for _, row := range rows {
+		texts = append(texts, row.Text)
+	}
+	if want := []string{"first", "thinking", "second"}; !slices.Equal(texts, want) {
+		t.Errorf("rows are %q, want %q with no blank answer row", texts, want)
 	}
 }
 
