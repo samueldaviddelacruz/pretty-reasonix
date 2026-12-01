@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"pretty-reasonix/internal/agent"
 	"pretty-reasonix/internal/config"
@@ -185,6 +186,41 @@ func TestAPresetChangeCannotAlterTheTurnThatIsRunning(t *testing.T) {
 	}
 	if !strings.Contains(blocks[1], "delivery") {
 		t.Errorf("the next turn did not pick up the new preset:\n%s", blocks[1])
+	}
+}
+
+// TestARefusedNilContextLeavesTheControllerUsable is E4-T18. The refusal used to return with the controller's lock still
+// held, so the caller saw a clear error and the next call of any kind blocked forever. The second Run happens on its own
+// goroutine with a deadline, because a test that calls it directly would hang where it should fail.
+func TestARefusedNilContextLeavesTheControllerUsable(t *testing.T) {
+	t.Parallel()
+	c := newController(t, &recorder{}, policyWith(agent.PresetBalanced))
+
+	var missing context.Context
+	if _, err := c.Run(missing, agent.TurnInput{Text: "first"}); err == nil {
+		t.Fatal("a nil context was accepted")
+	}
+
+	finished := make(chan error, 1)
+	go func() {
+		control, err := c.Run(context.Background(), agent.TurnInput{Text: "second"})
+		if err == nil {
+			<-control.Done()
+		}
+		finished <- err
+	}()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatalf("Run after a refused one: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run after a refused one never returned, so the refusal kept the controller's lock")
+	}
+
+	// The refused turn never began, so it takes no number.
+	if got := c.Messages()[0].ID; got != "turn-0001/input" {
+		t.Errorf("the first turn to begin is %q, want turn-0001/input", got)
 	}
 }
 
