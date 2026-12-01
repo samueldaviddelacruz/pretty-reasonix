@@ -64,25 +64,22 @@ func TestEmitNeverBlocks(t *testing.T) {
 }
 
 // TestADroppedEventIsReportedWithItsCount is the claim worth asserting: one notice, naming how many
-// events were lost. The generated version found the first notice and stopped, so duplicates passed a
-// test named "Once".
+// events were lost, and only once. The generated version found the first notice and stopped, so
+// duplicates passed a test named "Once".
 func TestADroppedEventIsReportedWithItsCount(t *testing.T) {
 	t.Parallel()
 	sink := event.NewChannelSink()
-	for range event.SinkBufferSize {
-		sink.Emit(event.TurnStarted{})
-	}
-	for range 3 {
-		sink.Emit(event.TurnStarted{})
+	for range event.SinkBufferSize + 3 {
+		sink.Emit(event.TextDelta{TurnID: "t", Text: "x"})
 	}
 	if got := sink.Dropped(); got != 3 {
-		t.Fatalf("Dropped() is %d while the buffer is full, want 3 counted and unreported", got)
+		t.Fatalf("Dropped() is %d while the queue is full, want 3 counted and unreported", got)
 	}
 
-	events := drain(sink)
-	// One event lands, and the notice rides with it.
+	// Drained twice with an event in between, so a notice repeated on the second drain is seen.
+	events := sink.Drain()
 	sink.Emit(event.TurnStarted{})
-	events = append(events, drain(sink)...)
+	events = append(events, sink.Drain()...)
 
 	var notices []event.Notice
 	for _, e := range events {
@@ -102,18 +99,7 @@ func TestADroppedEventIsReportedWithItsCount(t *testing.T) {
 	if got := sink.Dropped(); got != 0 {
 		t.Errorf("Dropped() is %d after the notice was delivered, want 0", got)
 	}
-}
-
-// drain empties what is buffered without a sleep, so the test does not depend on how fast the machine
-// is. The generated version used a 10ms timeout, which is the shape that turns flaky under load.
-func drain(s *event.ChannelSink) []event.Event {
-	var events []event.Event
-	for {
-		select {
-		case e := <-s.Events():
-			events = append(events, e)
-		default:
-			return events
-		}
+	if got := sink.TotalDropped(); got != 3 {
+		t.Errorf("TotalDropped() is %d, want the 3 ever lost: the total is never reset", got)
 	}
 }

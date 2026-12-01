@@ -42,40 +42,16 @@ func newPump(sink *event.ChannelSink, send func(tea.Msg)) *pump {
 // run forwards events until the context ends. It never returns an error: a frontend that cannot be told what happened
 // has nothing to do with the failure, and the caller's cancellation is the only way out.
 func (p *pump) run(ctx context.Context) {
-	events := p.sink.Events()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case first, ok := <-events:
-			if !ok {
-				return
-			}
-			// Everything already queued goes in the same message. The select's default is what makes this a drain
-			// rather than a wait: if the channel is empty the batch ships now, and the next burst starts a new one.
-			batch := collect(first, events)
-			p.send(batchMsg{Events: batch, Lost: p.sink.TotalDropped()})
+		case <-p.sink.Ready():
 		}
-	}
-}
-
-// collect takes the event it was given and everything else already waiting, for as long as nothing blocks.
-//
-// A closed channel ends the batch rather than producing a zero event: the pump's own exit follows on the next
-// iteration, and inventing an event here would put a message in front of the model that the engine never sent.
-func collect(first event.Event, events <-chan event.Event) []event.Event {
-	// Bounded by what was queued when the burst began. Without a bound, a producer fast enough to keep the sink
-	// non-empty makes an empty-channel check unreachable: no batch is ever sent, the renderer starves, and the slice
-	// grows without limit — and the drop policy exists exactly for that producer.
-	queued := len(events)
-	batch := make([]event.Event, 0, queued+1)
-	batch = append(batch, first)
-	for range queued {
-		next, ok := <-events
-		if !ok {
-			break
+		batch := p.sink.Drain()
+		if len(batch) == 0 {
+			continue
 		}
-		batch = append(batch, next)
+		p.send(batchMsg{Events: batch, Lost: p.sink.TotalDropped()})
 	}
-	return batch
 }
