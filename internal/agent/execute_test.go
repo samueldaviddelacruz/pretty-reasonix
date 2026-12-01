@@ -187,7 +187,7 @@ func TestBothFailureKindsReachTheModelThroughOnePath(t *testing.T) {
 		t.Error("a broken tool was reported as ordinary output")
 	}
 
-	messages := outcome.Messages("turn-1")
+	messages := outcome.Messages("turn-1", 1)
 	if len(messages) != 3 {
 		t.Fatalf("%d messages, want one per call", len(messages))
 	}
@@ -287,7 +287,7 @@ func TestAToolReportingBadNewsStillSaysSomething(t *testing.T) {
 	if outcome.Results[0].News == nil {
 		t.Fatal("the tool's report about the world was dropped before anything could read it")
 	}
-	messages := outcome.Messages("turn-1")
+	messages := outcome.Messages("turn-1", 1)
 	if messages[0].Content == "" {
 		t.Fatal("the model was told nothing about why the tool produced nothing")
 	}
