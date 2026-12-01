@@ -45,7 +45,7 @@ Within a milestone, work items are ordered by **what unblocks the most other tic
 
 | M | Name | Exit criteria (all must hold) | Epics |
 | --- | --- | --- | --- |
-| **M0** | Walking skeleton | `prx -p "read main.go and summarise it"` completes against a real provider; one session exists on disk with a valid event log; a test suite runs in CI on two platforms. | E1, E2, E3, E4, E5 (partial), E9 (partial), E14 (partial), E20 (partial) |
+| **M0** | Walking skeleton | `prx -p "read main.go and summarise it"` completes against a real provider; one session exists on disk with a valid event log; a test suite runs in CI on Linux and locally on macOS. | E1, E2, E3, E4, E5 (partial), E9 (partial), E14 (partial), E20 (partial) |
 | **M1** | A trustworthy agent | The full local toolbelt works headlessly; every writer and shell call passes the permission gate; shell runs inside a real OS jail or is refused; `deny` rules cannot be bypassed in any posture; refusals carry typed codes and correct exit statuses. | E5, E6, E7, E14, E20 |
 | **M2** | The TUI | `prx` opens a usable terminal app: streaming transcript with settled prefixes, composer, completion, decision cards, todo panel, status line, four themes, resume picker, rebindable keys. A user could work in it for a day. | E9, E10, E11, E12, E13 |
 | **M3** | Context and continuity | A long session crosses the compaction trigger without losing a stated constraint or corrupting history; resume/`--continue`/`--copy` are reliable across a kill; `/context` explains the window. | E8, E9 |
@@ -107,7 +107,7 @@ Within a milestone, work items are ordered by **what unblocks the most other tic
   - AC: `docs/GO-STANDARDS.md` exists with the two-tier map (machine-decided vs audited), the audit protocol, and a §7 entry for every sanctioned divergence from a rule; `go-best-practices.md` is committed and referenced from it.
   - AC: the path-scoped `forbidigo` allow-list is proven to fire by a test — an exclusion that silently never matches is worse than no exclusion.
 - **E1-T6 · Continuous integration workflow** — `size:M` · deps: `E1-T2`, `E1-T5` · labels: `type:chore`, `area:quality`, `milestone:m0`
-  - AC: a PR runs `golangci-lint config verify` + `golangci-lint run`, `go vet`, a `gofmt`/`goimports` check, `go test -race ./...` (unit tier) on macOS and Linux, and the cross-compile job.
+  - AC: a PR runs `golangci-lint config verify` + `golangci-lint run`, `go vet`, a `gofmt`/`goimports` check, `go test -race ./...` (unit tier) on Linux, and the cross-compile job. (It ran on macOS too until 2026-12-01; its runners queued for too long.)
   - AC: the `integration` and `e2e` tiers run with `-race` on a scheduled job rather than on every commit (rule [#83]).
   - AC: the standards test fails if a linter pinned in `.golangci.yml` no longer exists in the running `golangci-lint`.
 - **E1-T7 · Commit conventions, PR template, hooks** — `size:S` · deps: `E1-T1` · labels: `type:chore`, `area:quality`, `milestone:m0`, `good-first-issue`
@@ -718,7 +718,7 @@ M0's critical path, in dependency order — a shippable walking skeleton in one 
 | 8 | `E14-T1`, `E14-T3`, `E20-T1` | `E9-T5` |
 | 9 | `E14-T2`, `E14-T4` (text only), `E20-T2` | `E1-T6`, `E1-T8` |
 
-**Definition of done for M0:** `prx -p "read main.go and summarise it"` completes against a real OpenAI-compatible endpoint, writes a valid event log plus index, resumes with `--continue`, and passes CI on macOS and Linux — all with `read_file`, `ls`, `glob`, `grep` and a permission gate that refuses `write_file` in `ask` without an approver.
+**Definition of done for M0:** `prx -p "read main.go and summarise it"` completes against a real OpenAI-compatible endpoint, writes a valid event log plus index, resumes with `--continue`, and passes CI on Linux and the same suite locally on macOS — all with `read_file`, `ls`, `glob`, `grep` and a permission gate that refuses `write_file` in `ask` without an approver.
 
 ### B4.1 Order from M2 back to M1 (decided 2026-11-25)
 

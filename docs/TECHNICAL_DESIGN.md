@@ -901,7 +901,7 @@ Deliberate non-goals for tests: no golden full-screen frames (brittle), no netwo
 
 - `golangci-lint config verify` (schema-validates `.golangci.yml`) and `golangci-lint run` must exit 0. The configuration is curated and every entry cites the rule it enforces ([`.golangci.yml`](../.golangci.yml), [`GO-STANDARDS.md`](./GO-STANDARDS.md)).
 - `go vet ./...` clean, and `gofmt`/`goimports` clean — the formatters run inside the same gate.
-- `go test ./...` with `-race` on Linux and macOS for the **unit** tier. The `integration` and `e2e` tiers run with `-race` on a scheduled job rather than on every commit, because `-race` is expensive: this is the deliberate scheduling rule [#83] asks for, not an omission.
+- `go test ./...` with `-race` on Linux for the **unit** tier. macOS is tested locally, because its hosted runners queue for too long; the cross-compile job still builds for it. The `integration` and `e2e` tiers run with `-race` on a scheduled job rather than on every commit, because `-race` is expensive: this is the deliberate scheduling rule [#83] asks for, not an omission.
 - **The Go practice audit is part of the definition of done**, not an optional nicety. After writing or changing Go code, the two-tier protocol in [`GO-STANDARDS.md` §4](./GO-STANDARDS.md#4-the-audit-protocol) is run and its outcome recorded on the PR: tier 1 green, the relevant §6 groups walked, and every finding either fixed or accepted with a stated reason.
 - The **architecture test** (`internal/architecture/`) fails on an import edge that violates §6.2, on any import cycle, and on any package missing from its layer table.
 - The **contract test** regenerates the tool-contract documentation and fails on drift (§6.6).

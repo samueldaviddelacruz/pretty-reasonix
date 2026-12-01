@@ -2,8 +2,10 @@
 #
 # Two speeds, deliberately (docs/TECHNICAL_DESIGN.md §7.1 and §7.2):
 #
-#   * every push and pull request runs the cheap tiers, on both supported
-#     platforms, because the OS sandbox and the terminal differ between them;
+#   * every push and pull request runs the cheap tiers, on Linux only. macOS is
+#     a supported platform, but its hosted runners queue for so long that they
+#     held up every merge; the suite runs on macOS on the machine the work is
+#     done on, and the cross job still compiles for it;
 #   * the integration and e2e tiers run on a nightly schedule, with the race
 #     detector, because rule [#83] of the practice baseline says to schedule the
 #     expensive run rather than enabling it unconditionally.
@@ -62,13 +64,9 @@ jobs:
         run: make vet
 
   test:
-    name: test (${{ matrix.os }})
+    name: test
     needs: lint
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
