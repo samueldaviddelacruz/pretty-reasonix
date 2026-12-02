@@ -153,6 +153,9 @@ type model struct {
 	// sendErr is why the last send was refused, if it was. Shown in the status line, because the program owns the
 	// terminal and there is nowhere else for it to go.
 	sendErr string
+	// unsaved is set when the session reports it has stopped being saved. It stays set: the notice row scrolls away with
+	// the transcript, and the loss it reports does not.
+	unsaved bool
 	events  int
 	lost    int64
 }
@@ -232,11 +235,15 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			// Animation state is read here, from the events as they actually arrive: every burst from the pump is wrapped,
 			// so a case on a raw TurnStarted never fires and the spinner never starts. A start and a finish in one batch
 			// leaves the program idle, which is why this is a loop over the burst rather than a case outside it.
-			switch e.(type) {
+			switch typed := e.(type) {
 			case event.TurnStarted:
 				m.animating = true
 			case event.TurnDone:
 				m.animating = false
+			case event.Notice:
+				if typed.Code == event.CodeSessionWriteFailed {
+					m.unsaved = true
+				}
 			}
 			m.reducer.Apply(e)
 		}
@@ -294,6 +301,9 @@ func (m *model) View() tea.View {
 	}
 	status := fmt.Sprintf("%s · %s · %dx%d · %s · %d frame(s) · %d event(s) · %d lost · %s · cursor:%s",
 		prefix, mode, m.width, m.height, elapsed, m.frames, m.events, m.lost, followingLabel(m.viewport), m.composer.Shape())
+	if m.unsaved {
+		status += " · session not saved"
+	}
 	if m.sendErr != "" {
 		status += " · " + m.sendErr
 	}

@@ -151,3 +151,25 @@ func TestPrintModeGivesTheAnswerAndNothingElse(t *testing.T) {
 		t.Errorf("a clean print run wrote %q to stderr", stderr.String())
 	}
 }
+
+// TestALostSessionIsReportedOnStderrWhenItHappens is E9-T13's headless clause: a session that stopped saving is something
+// a person must act on, so it goes to stderr as it arrives — even under --print, whose stdout is only the answer — and
+// it does not fail the turn, whose answer is still good. The exit code is Close's to set, once the run is over.
+func TestALostSessionIsReportedOnStderrWhenItHappens(t *testing.T) {
+	t.Parallel()
+	for _, quiet := range []bool{false, true} {
+		var stdout, stderr bytes.Buffer
+		p := &printer{stdout: &stdout, stderr: &stderr, quiet: quiet}
+		p.Emit(event.Notice{Level: event.NoticeWarn, Code: event.CodeSessionWriteFailed, Text: "disk full"})
+
+		if !strings.Contains(stderr.String(), event.CodeSessionWriteFailed) || !strings.Contains(stderr.String(), "disk full") {
+			t.Errorf("quiet=%v: stderr is %q, want the notice", quiet, stderr.String())
+		}
+		if strings.Contains(stdout.String(), "disk full") {
+			t.Errorf("quiet=%v: the warning was printed on stdout too: %q", quiet, stdout.String())
+		}
+		if p.failed {
+			t.Errorf("quiet=%v: a warning failed the turn", quiet)
+		}
+	}
+}

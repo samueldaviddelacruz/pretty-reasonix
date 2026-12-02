@@ -175,7 +175,7 @@ func (c *Controller) commit(turnID string, round Round, itemID string, roundNum 
 	}
 	// The entry carries the round so that two rounds of one turn cannot share an id; the event keeps the item id.
 	committedID := fmt.Sprintf("%s/r%d/assistant", turnID, roundNum)
-	c.transcript.Append(session.Message{
+	c.record(session.Message{
 		ID:        committedID,
 		Role:      provider.RoleAssistant,
 		Content:   round.Text,
