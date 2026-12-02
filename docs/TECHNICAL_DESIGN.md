@@ -891,6 +891,17 @@ Deliberate non-goals for tests: no golden full-screen frames (brittle), no netwo
 | Integration | `integration` build tag | Scheduled and on demand. Touches real processes, the OS sandbox and MCP subprocesses. |
 | End-to-end | `e2e` build tag | Scheduled. Assembles the real controller; still no network. |
 
+**How to run the end-to-end tier:** `make e2e` (or
+`go test -race -count=1 -tags e2e ./e2e/... ./internal/frontend/run/...`). The `run` package's test drives the
+headless printer, which is unexported there, so it lives in that package rather than in `e2e/`. It builds the real assembled program — headless runner and
+TUI — against a scripted fake provider and asserts exit codes, stdout and stderr, session-log contents
+and model requests; the TUI scenarios drive the real `tea.Program` through real input bytes. It uses no
+network beyond localhost, writes nothing outside temporary directories, and carries the `e2e` tag so the
+unit tier stays fast. Exit codes covered: 0, 1 (provider and configuration failure) and 2 (nothing to
+do). Codes 3 and 4 cannot be produced yet — no code path returns them — so they are not covered here;
+they are noted in the tier's header comment (`e2e/e2e_test.go`) so a reader looking for them knows the
+gap is deliberate.
+
 - **No sleeping, ever** (rule [#86]), including in tests. Synchronise on channels or an injected clock; `forbidigo` fails the build on `time.Sleep`.
 - **The clock is injected** (rule [#87]): timers, the spinner, flash and elapsed-time rendering read a clock interface with a fake in tests. `time.Now()` inside library code is a lint error, so untestable time usage cannot creep in.
 - **Provider wire kinds are tested against `httptest`** (rule [#88]) with recorded response bodies — one fixture per kind covering text, tool calls, reasoning, usage, truncation and error.

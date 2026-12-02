@@ -47,8 +47,8 @@ var layers = []struct {
 		[]string{"internal/assembly"}},
 	{5, "frontends: they drive the controller, and nothing drives them",
 		[]string{"internal/frontend"}},
-	{6, "the process entry point, which only calls the CLI layer",
-		[]string{"cmd"}},
+	{6, "the process entry point, which only calls the CLI layer, and the e2e tier that drives it",
+		[]string{"cmd", "e2e"}},
 }
 
 // isolatedLayers import nothing from outside themselves. The boundary is the layer rather than each
