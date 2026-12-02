@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"pretty-reasonix/internal/config"
 	"pretty-reasonix/internal/frontend/run"
 )
 
@@ -91,11 +92,15 @@ func TestRunReportsUsageErrors(t *testing.T) {
 
 // TestTheTaskCanComeFromStdin: a pipe or a heredoc is the second way to say it, and neither should need quoting.
 //
-// The run stops at the provider — there is no model configured in a test — but the point is that stdin reached
-// the point where a task is used, which is what the exit code shows: 1 from wire failure, not 2 from "nothing to
-// do".
+// The run stops before a model, because the home it is given holds no configuration, but the point is that stdin
+// reached the point where a task is used, which is what the exit code shows: 1 from a failed run, not 2 from "nothing
+// to do".
+//
+// The home is a temporary one, and that is the point of the first line. With the real one this test read the
+// developer's configuration and key, sent the task to their provider on every run, and left a session behind each time.
+// It is not parallel because t.Setenv owns the process environment.
 func TestTheTaskCanComeFromStdin(t *testing.T) {
-	t.Parallel()
+	t.Setenv(config.HomeEnvVar, t.TempDir())
 	var stdout, stderr bytes.Buffer
 	code := run.Run(nil, strings.NewReader("a task from a pipe"), &stdout, &stderr)
 	if code == 2 {
