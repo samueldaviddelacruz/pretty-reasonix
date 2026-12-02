@@ -235,9 +235,15 @@ func TestCanonicalSyncFailureCommitsRecord(t *testing.T) {
 	if err := log.Append(msg("first")); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
+	canonicalBefore := append([]byte(nil), canonical.data...)
 	canonical.failSync = true
 	if err := log.Append(msg("second")); !errors.Is(err, ErrCanonicalWrite) {
 		t.Fatalf("error %v is not ErrCanonicalWrite", err)
+	}
+	// A line whose sync failed may or may not be on disk, so it is taken back out: the view stays a prefix of the
+	// record rather than holding a line nobody can say was saved.
+	if string(canonical.data) != string(canonicalBefore) {
+		t.Errorf("canonical after failed sync: got %q, want %q", canonical.data, canonicalBefore)
 	}
 	if log.revision != 2 || log.length != 2 {
 		t.Errorf("counters: revision=%d length=%d, want 2/2", log.revision, log.length)
@@ -407,5 +413,53 @@ func TestEventLenTracksFileSize(t *testing.T) {
 	}
 	if log.eventLen != int64(len(events.data)) {
 		t.Errorf("eventLen=%d, want %d", log.eventLen, len(events.data))
+	}
+}
+
+// TestAResumedCanonicalViewKeepsItsLines is the canonical half of the resumed-log test: the view's length is read from
+// the file when the log is reopened, so a short write truncates back to the lines already there rather than to zero.
+func TestAResumedCanonicalViewKeepsItsLines(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	eventsPath := filepath.Join(dir, "events.log")
+	canonicalPath := filepath.Join(dir, "canonical.jsonl")
+
+	first, err := CreateLog(eventsPath, canonicalPath)
+	if err != nil {
+		t.Fatalf("CreateLog: %v", err)
+	}
+	for _, text := range []string{"first", "second"} {
+		if err = first.Append(msg(text)); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	if err = first.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	before, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	resumed, err := CreateLog(eventsPath, canonicalPath)
+	if err != nil {
+		t.Fatalf("CreateLog resume: %v", err)
+	}
+	t.Cleanup(func() { _ = resumed.Close() })
+	inner, ok := resumed.canonical.(*os.File)
+	if !ok {
+		t.Fatalf("canonical is %T, want *os.File", resumed.canonical)
+	}
+	resumed.canonical = &failWrap{inner: inner, failWrite: true, shortWrite: 4}
+
+	if err = resumed.Append(msg("third")); !errors.Is(err, ErrCanonicalWrite) {
+		t.Fatalf("error %v is not ErrCanonicalWrite", err)
+	}
+	after, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatalf("ReadFile after failure: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("canonical view after a short write: got %q, want %q", after, before)
 	}
 }

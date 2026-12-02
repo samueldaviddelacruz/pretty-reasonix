@@ -28,9 +28,9 @@ var (
 	// on disk, so the caller must not roll back the revision or the length; the error is returned only so the
 	// caller can report that the view is incomplete.
 	ErrCanonicalWrite = errors.New("the canonical transcript could not be written")
-	// errLogUnusable reports a log whose event file could not be truncated back to its prior length after a failed
-	// write. No further append or replace can be trusted to leave the file and the counters in agreement, so every
-	// later call returns this without touching the files.
+	// errLogUnusable reports a log one of whose files could not be truncated back to its prior length after a failed
+	// write. No further append or replace can be trusted to leave the files and the counters in agreement, so every
+	// later call returns this without touching them.
 	errLogUnusable = errors.New("the log is unusable after a failed truncation")
 )
 
@@ -120,7 +120,11 @@ func CreateLog(eventsPath, canonicalPath string) (*Log, error) {
 		_ = canonical.Close()
 		return nil, fmt.Errorf("reading the canonical transcript: %w", err)
 	}
-	return &Log{events: events, canonical: canonical, revision: revision, length: length, eventLen: info.Size(), canonicalLen: canonicalInfo.Size()}, nil
+	return &Log{
+		events: events, canonical: canonical,
+		revision: revision, length: length,
+		eventLen: info.Size(), canonicalLen: canonicalInfo.Size(),
+	}, nil
 }
 
 // chainOf reads the revision and message count an existing log ends at.
@@ -310,12 +314,8 @@ func (l *Log) recoverEventLog(preLen int64) {
 	l.eventLen = preLen
 }
 
-// recoverCanonical truncates the canonical view back to preLen after a failed write. A short write leaves a
-// fragment behind that would glue the next line onto it, and the view is a readable copy of the record, so the
-// fragment is removed the same way the event log's partial line is. If the truncation fails, the view cannot be
-// trusted to agree with the record either, so the log is marked unusable — the same treatment the event log gets
-// when its own truncation fails. The event log stays committed; later calls refuse rather than write onto a
-// view that is known to be corrupt.
+// recoverCanonical truncates the canonical view back to preLen after a failed write, and marks the log unusable when
+// it cannot (writeCanonical says why).
 func (l *Log) recoverCanonical(preLen int64) {
 	if err := l.canonical.Truncate(preLen); err != nil {
 		l.unusable = fmt.Errorf("%w: %w", errLogUnusable, err)
