@@ -256,6 +256,14 @@ func (p *printer) Emit(e event.Event) {
 			p.failed = true
 			return
 		}
+		if typed.Level == event.NoticeWarn {
+			// A warning is something a person must act on — a session that stopped saving is the one that exists — so
+			// it goes to stderr as it arrives, under --print too. It does not fail the turn: the answer is still good,
+			// and whatever the warning costs is for the end of the run to judge.
+			p.endRow()
+			_, _ = fmt.Fprintf(p.stderr, "[%s] %s\n", typed.Code, typed.Text)
+			return
+		}
 		if p.quiet {
 			return
 		}

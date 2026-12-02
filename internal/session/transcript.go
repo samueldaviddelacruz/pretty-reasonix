@@ -51,7 +51,8 @@ type Transcript struct {
 	//
 	// Append takes no error because the turn has already produced an answer worth showing: a session
 	// that cannot be written is a loss of history, and failing the turn over it would throw away the
-	// answer too. The caller reports this once, at the end, rather than the loop deciding per message.
+	// answer too. The controller reads it after each append and announces the first failure as it happens (E9-T13);
+	// Close returns it again, so the run's exit can say the session was not fully saved.
 	writeErr error
 }
 

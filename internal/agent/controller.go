@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"pretty-reasonix/internal/contract/event"
 	"pretty-reasonix/internal/contract/provider"
@@ -62,6 +63,9 @@ type Controller struct {
 	// nextTurn is the number of the next turn, guarded by mu. A resumed session seeds it from the highest turn
 	// already in its log, so ids never repeat across a resume.
 	nextTurn uint64
+	// saveReported is set once the session's first write failure has been announced, so a log that stopped writing
+	// says so once rather than once per message for the rest of the session.
+	saveReported atomic.Bool
 }
 
 // NewController wires a controller. Every field that a turn cannot run without is required: a
@@ -187,7 +191,7 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 		running.finish()
 	}()
 
-	c.transcript.Append(session.Message{
+	c.record(session.Message{
 		ID:   running.id + "/input",
 		Role: provider.RoleUser,
 		// RawContent is what arrived, Content is what the model should read. Until something rewrites
@@ -201,7 +205,7 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 	// A record left by an earlier turn goes in before this one's answer is requested, so the model starts
 	// the turn knowing what the last one was doing rather than asking the person to explain again.
 	if pending := c.takeRecovery(); pending != nil {
-		c.transcript.Append(session.Message{
+		c.record(session.Message{
 			ID:           running.id + "/recovery",
 			Role:         provider.RoleUser,
 			Content:      pending.Render(),
@@ -210,7 +214,7 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 		c.sink.Emit(event.Notice{Level: event.NoticeInfo, Code: "turn.recovered", Text: pending.TurnID})
 	}
 	// Placed after the input and the policy so the record reads as context rather than as the request.
-	c.transcript.Append(session.Message{
+	c.record(session.Message{
 		ID:           running.id + "/policy",
 		Role:         provider.RoleUser,
 		Content:      policy.Block(),
@@ -241,7 +245,7 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 
 		outcome := Executor{Registry: c.registry, Boundary: c.boundary, Sink: c.sink, TurnID: running.id}.Run(ctx, PlanBatch(round.Calls, c.registry))
 		for _, message := range outcome.Messages(running.id, roundNum) {
-			c.transcript.Append(message)
+			c.record(message)
 		}
 		switch {
 		case outcome.Interrupted:
@@ -347,4 +351,22 @@ func nextTurnAfter(transcript *session.Transcript) uint64 {
 		}
 	}
 	return highest + 1
+}
+
+// record appends m to the transcript and, the first time the session fails to save, says so at once.
+//
+// Append keeps its failure rather than returning it, so that a disk problem cannot cost the answer the turn produced;
+// but kept and unspoken, a failure at minute one was first heard of at exit, after an hour that was never written.
+// Checking here, after every append, is what turns "reported at Close" into "reported when it happened".
+func (c *Controller) record(m session.Message) {
+	c.transcript.Append(m)
+	err := c.transcript.WriteError()
+	if err == nil || !c.saveReported.CompareAndSwap(false, true) {
+		return
+	}
+	c.sink.Emit(event.Notice{
+		Level: event.NoticeWarn,
+		Code:  event.CodeSessionWriteFailed,
+		Text:  "this session is no longer being saved: " + err.Error(),
+	})
 }

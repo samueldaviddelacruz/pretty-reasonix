@@ -186,6 +186,11 @@ const (
 	NoticeError NoticeLevel = "error"
 )
 
+// CodeSessionWriteFailed is the notice a session emits, once, when it stops being saved. It is named here rather than
+// written out at each end because two frontends act on it — the TUI keeps it in the status line, `prx run` puts it on
+// stderr — and a code spelled three times is a code that will one day be spelled two ways.
+const CodeSessionWriteFailed = "session.write_failed"
+
 // TurnStatus is how a turn ended, which is not the same as whether it succeeded: a blocked turn is
 // waiting on a question rather than wrong.
 type TurnStatus string

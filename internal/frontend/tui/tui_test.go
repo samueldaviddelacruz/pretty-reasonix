@@ -13,6 +13,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+
+	"pretty-reasonix/internal/contract/event"
 )
 
 // fakeClock is a clock a test moves by hand, which is the whole point of injecting one: a timer driven by it can be
@@ -127,5 +129,27 @@ func TestCtrlCQuitsAndNothingElseDoes(t *testing.T) {
 	}
 	if _, cmd := model.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}); cmd == nil {
 		t.Error("ctrl+c did not quit")
+	}
+}
+
+// TestTheStatusLineSaysWhenTheSessionIsNotSaved is E9-T13's TUI clause: the notice scrolls away with the transcript, so
+// the pinned status line keeps saying it for as long as the program runs.
+func TestTheStatusLineSaysWhenTheSessionIsNotSaved(t *testing.T) {
+	t.Parallel()
+	clock := &fakeClock{now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
+	m := newModel(Options{Now: clock.Now, In: strings.NewReader(""), Out: &bytes.Buffer{}, Width: 200, Height: 24})
+	if strings.Contains(m.View().Content, "not saved") {
+		t.Fatalf("a healthy session already says it is not saved: %q", m.View().Content)
+	}
+
+	next, _ := m.Update(batchMsg{Events: []event.Event{
+		event.Notice{Level: event.NoticeWarn, Code: event.CodeSessionWriteFailed, Text: "disk full"},
+	}})
+	next, _ = next.Update(batchMsg{Events: []event.Event{event.TurnDone{Status: event.StatusDone}}})
+
+	view := next.View().Content
+	lines := strings.Split(strings.TrimRight(view, "\n"), "\n")
+	if status := lines[len(lines)-1]; !strings.Contains(status, "session not saved") {
+		t.Errorf("the status line is %q, want it to say the session is not saved", status)
 	}
 }
