@@ -31,7 +31,7 @@ BUILDFLAGS := -trimpath
 # Overridable so a machine that keeps the linter outside PATH still works.
 GOLANGCI_LINT ?= golangci-lint
 
-.PHONY: build cross pure-go test vet fmt lint clean mutation
+.PHONY: build cross pure-go test vet fmt lint clean mutation e2e
 
 # build compiles the binary for this machine into bin/.
 build:
@@ -69,6 +69,13 @@ vet:
 # which runs the configured gofmt/goimports formatters.
 fmt:
 	gofmt -l -w .
+
+# e2e runs the end-to-end tier: build-tagged tests that drive the real assembled program.
+# They are scheduled rather than per-commit (docs/TECHNICAL_DESIGN.md §7.1), and the tier is
+# the point of the ticket, so it gets its own target. The run package's test drives the headless
+# printer (unexported), so it must live there and is covered here too.
+e2e:
+	go test -race -count=1 -tags e2e ./e2e/... ./internal/frontend/run/...
 
 # lint validates the configuration before running it, because a config the tool
 # no longer understands would otherwise pass as "no findings".
