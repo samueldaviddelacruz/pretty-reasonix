@@ -54,3 +54,8 @@ go.work.sum
 # The harness's own project memory: it accumulates local paths and session notes, so it is
 # machine-specific even when a line of it is worth sharing.
 /AGENTS.md
+
+# Agent skills installed locally (by a skills manager, pinned in skills-lock.json): third-party, often edited in
+# place, and re-installed per machine, so neither the skills nor the lock belong in the tree.
+/.agents/
+/skills-lock.json
