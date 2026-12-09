@@ -133,6 +133,27 @@ func Build(options Options) (*Run, error) {
 		return nil, err
 	}
 
+	// The one switch door: resolves a reference and builds or reuses the provider for it. Providers are
+	// cached per model, because rebuilding one on every switch would throw away the connection and the
+	// vendor's prefix cache for a switch that happens between turns.
+	builtProviders := map[string]provider.Provider{}
+	switchModel := func(reference string) (model.Model, provider.Provider, error) {
+		switched, resolveErr := model.Resolve(loaded.Config, reference)
+		if resolveErr != nil {
+			return model.Model{}, nil, resolveErr
+		}
+		key := switched.Provider + "/" + switched.Name
+		if cached, ok := builtProviders[key]; ok {
+			return switched, cached, nil
+		}
+		fresh, newErr := newProvider(paths, loaded.Config, switched)
+		if newErr != nil {
+			return model.Model{}, nil, newErr
+		}
+		builtProviders[key] = fresh
+		return switched, fresh, nil
+	}
+
 	// One session per run, created here so that persistence is a wiring decision rather than something the loop knows
 	// about. Resuming is E9-T5's flags; this ticket only has to make a run outlive itself.
 	if options.Now.IsZero() {
@@ -187,9 +208,10 @@ func Build(options Options) (*Run, error) {
 			Permissions: loaded.Config.Permissions,
 			Sandbox:     loaded.Config.Sandbox,
 		},
-		Models:  []model.Model{resolved},
-		Tools:   registry.Names(),
-		Schemas: registry.Schemas(),
+		SwitchModel: switchModel,
+		Models:      []model.Model{resolved},
+		Tools:       registry.Names(),
+		Schemas:     registry.Schemas(),
 		// Handed over here rather than defaulted in the controller: a turn without a registry can only
 		// talk, and that should be a decision, not an accident.
 		Registry: registry,
