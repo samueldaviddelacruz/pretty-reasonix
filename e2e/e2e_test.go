@@ -3,10 +3,13 @@
 package e2e_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -732,69 +735,186 @@ func TestHeadlessRunSendsTheSystemPrompt(t *testing.T) {
 	})
 }
 
-// TestHeadlessRunExitsOneOnCtrlC sends SIGINT to a running headless run against a scripted provider that waits
-// at a gate. The run must cancel the turn, close the session, exit 1 and report the interruption, and every message
-// the turn committed must reach the log. A second SIGINT is not caught and kills the process, which cannot be
-// asserted in-process.
+// TestHeadlessRunCancelsOnASignal is E14-T8 for SIGINT and SIGTERM alike. The model is held at a gate; the signal
+// must cancel the turn, and the run must exit 1, say it was interrupted, leave every message the turn committed in the
+// log, and close the session.
 //
-//nolint:paralleltest // process-global PRX_HOME, see above
-func TestHeadlessRunExitsOneOnCtrlC(t *testing.T) {
-	h := newHarness(t, textRound("answer after cancel"))
-	gate := make(chan struct{})
-	entered := make(chan struct{})
-	h.script.gate = gate
-	h.script.entered = entered
+//nolint:paralleltest // process-global PRX_HOME, and a signal goes to the whole process
+func TestHeadlessRunCancelsOnASignal(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			h := newHarness(t, textRound("never sent"), textRound("carried on"))
+			gate := make(chan struct{})
+			entered := make(chan struct{})
+			h.script.gate = gate
+			h.script.entered = entered
 
-	type outcome struct {
-		code   int
-		stdout string
-		stderr string
+			type outcome struct {
+				code   int
+				stderr string
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				var stdout, stderr strings.Builder
+				code := cli.Run([]string{"run", "--dir", h.workspace, "first task"}, &stdout, &stderr)
+				done <- outcome{code, stderr.String()}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the run never reached the model")
+			}
+			if err := syscall.Kill(syscall.Getpid(), sig); err != nil {
+				t.Fatalf("sending %v: %v", sig, err)
+			}
+			var result outcome
+			select {
+			case result = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("the run never exited after %v", sig)
+			}
+			if result.code != 1 {
+				t.Fatalf("exit code = %d, want 1; stderr = %s", result.code, result.stderr)
+			}
+			if !strings.Contains(result.stderr, "interrupted") {
+				t.Fatalf("stderr = %q, want the interruption named", result.stderr)
+			}
+
+			// Every message the turn committed is in the request the model was answering when the signal came,
+			// after the system prompt; the log must hold the same ones, in the same order.
+			sessions := h.sessions(t)
+			if len(sessions) != 1 {
+				t.Fatalf("sessions created = %v, want exactly one", sessions)
+			}
+			var logged []string
+			for _, message := range h.logMessages(t, sessions[0]) {
+				if !message.Hidden {
+					logged = append(logged, string(message.Role)+": "+message.Content)
+				}
+			}
+			request := h.script.requestsSeen()[0].Messages[1:]
+			sent := make([]string, 0, len(request))
+			for _, message := range request {
+				sent = append(sent, string(message.Role)+": "+message.Content)
+			}
+			if !slices.Equal(logged, sent) {
+				t.Fatalf("the log holds\n%q\nwant what the turn had committed\n%q", logged, sent)
+			}
+
+			// Closed: a session left open keeps its lease, and continuing it would be refused as in use.
+			close(gate)
+			code, _, stderr := h.run(t, "--dir", h.workspace, "--continue", "carry on")
+			if code != 0 {
+				t.Fatalf("continuing the interrupted session: exit code = %d, want 0; stderr = %s", code, stderr)
+			}
+			if got := h.sessions(t); len(got) != 1 {
+				t.Fatalf("sessions after continuing = %v, want the same one", got)
+			}
+		})
 	}
-	done := make(chan outcome, 1)
+}
+
+// stubbornRunEnv turns this test binary into the child of TestASecondSignalKillsTheRun.
+const stubbornRunEnv = "E2E_STUBBORN_RUN"
+
+// stubbornProvider never lets a turn end: it says when it is reached and when it is cancelled, and then ignores the
+// cancellation, so only a second signal can end that run.
+type stubbornProvider struct{ t *testing.T }
+
+func (stubbornProvider) Name() string { return "stubborn" }
+
+func (p stubbornProvider) Stream(ctx context.Context, _ provider.Request) (<-chan provider.Chunk, error) {
+	// Logged rather than printed: the parent runs this with -test.v, which streams it.
+	p.t.Log("entered")
+	<-ctx.Done()
+	p.t.Log("cancelled")
+	// A timer rather than an empty select, which the runtime can report as a deadlock, and bounded so that a parent
+	// that dies does not leave a process behind.
+	<-time.After(time.Minute)
+	return nil, ctx.Err()
+}
+
+// TestStubbornRunChild is not a test. Run with stubbornRunEnv set it is the prx run that TestASecondSignalKillsTheRun
+// starts and signals, because a signal that kills a process cannot be observed from inside it.
+func TestStubbornRunChild(t *testing.T) { //nolint:paralleltest // a helper process, and the only test running in it
+	if os.Getenv(stubbornRunEnv) == "" {
+		t.Skip("only meaningful as a helper process")
+	}
+	err := provider.Register("e2e-fake", func(provider.Config) (provider.Provider, error) { return stubbornProvider{t: t}, nil })
+	if err != nil {
+		t.Fatalf("registering the stubborn provider: %v", err)
+	}
+	code := cli.Run([]string{"run", "a task that will not stop"}, io.Discard, io.Discard)
+	t.Fatalf("the run ended on its own with exit code %d; it should have been killed", code)
+}
+
+// TestASecondSignalKillsTheRun is E14-T8's second criterion. The first Ctrl-C asks the turn to stop; a turn that will
+// not stop must not hold the person hostage, so the second Ctrl-C ends the process at once, killed by the signal.
+func TestASecondSignalKillsTheRun(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	writeConfig(t, home, "stubborn", "")
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^TestStubbornRunChild$", "-test.count=1")
+	child.Dir = t.TempDir()
+	child.Env = append(os.Environ(), stubbornRunEnv+"=1", config.HomeEnvVar+"="+home)
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	if startErr := child.Start(); startErr != nil {
+		t.Fatalf("starting the child run: %v", startErr)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill() })
+
+	lines := make(chan string)
 	go func() {
-		var stdout, stderr strings.Builder
-		code := cli.Run([]string{"run", "--dir", h.workspace, "first task"}, &stdout, &stderr)
-		done <- outcome{code, stdout.String(), stderr.String()}
+		defer close(lines)
+		for scanner := bufio.NewScanner(out); scanner.Scan(); {
+			lines <- scanner.Text()
+		}
 	}()
-
-	select {
-	case <-entered:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the run never reached the model")
-	}
-
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGINT); err != nil {
-		t.Fatalf("sending SIGINT: %v", err)
-	}
-
-	var result outcome
-	select {
-	case result = <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the run never exited after SIGINT")
-	}
-	if result.code != 1 {
-		t.Fatalf("exit code = %d, want 1; stderr = %s", result.code, result.stderr)
-	}
-	if !strings.Contains(result.stderr, "interrupted") {
-		t.Fatalf("stderr = %q, want the interruption named", result.stderr)
-	}
-
-	// The gate is still closed; close it so the goroutine's provider can unwind.
-	close(gate)
-
-	sessions := h.sessions(t)
-	if len(sessions) != 1 {
-		t.Fatalf("sessions created = %v, want exactly one", sessions)
-	}
-	messages := h.logMessages(t, sessions[0])
-	var sawTask bool
-	for _, message := range messages {
-		if message.Role == provider.RoleUser && strings.Contains(message.Content, "first task") {
-			sawTask = true
+	await := func(want string) {
+		t.Helper()
+		deadline := time.After(30 * time.Second)
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("the child ended before saying %q", want)
+				}
+				if strings.HasSuffix(line, ": "+want) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("the child never said %q", want)
+			}
 		}
 	}
-	if !sawTask {
-		t.Fatalf("session log has no user task message: %+v", messages)
+
+	await("entered")
+	if err := child.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	// The turn has seen the cancellation, so the first signal was handled and its handler stopped before the second.
+	await("cancelled")
+	if err := child.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+
+	exited := make(chan struct{})
+	go func() {
+		for range lines {
+		}
+		_ = child.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the second SIGINT did not end the run")
+	}
+	status, ok := child.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGINT {
+		t.Fatalf("the child ended with %v, want it killed by SIGINT", child.ProcessState)
 	}
 }

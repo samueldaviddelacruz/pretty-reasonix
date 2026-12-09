@@ -172,9 +172,14 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer cancel()
 	defer signal.Stop(sigCh)
 	go func() {
-		<-sigCh
-		signal.Stop(sigCh)
-		cancel()
+		// Also ends with the run: signal.Stop does not close the channel, so a run that saw no signal would leave
+		// this goroutine blocked for the life of the process, one per call when Run is called in-process.
+		select {
+		case <-sigCh:
+			signal.Stop(sigCh)
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
 
 	// Deferred as well as explicit below: a turn that failed on the way in still opened a session, and leaving its
