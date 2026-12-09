@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 )
 
 // Flags are the settings a command line can override, and nothing more.
@@ -94,6 +97,9 @@ func Load(projectPath, userPath string, flags Flags) (*Result, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", layer.path, err)
 		}
+		if promptErr := readSystemPrompt(cfg, meta, layer.path, layer.project); promptErr != nil {
+			return nil, promptErr
+		}
 		if layer.project {
 			result.Ignored = append(result.Ignored,
 				holdBackWidenings(cfg, &before, meta, layer.path)...)
@@ -107,33 +113,59 @@ func Load(projectPath, userPath string, flags Flags) (*Result, error) {
 	}
 
 	flags.applyTo(cfg)
-	if err := resolveSystemPrompt(cfg); err != nil {
-		return nil, err
-	}
 	return result, nil
 }
 
-// resolveSystemPrompt enforces the system_prompt rules at load time: the prompt is read
-// from a file now, not at request time, and setting both keys is a configuration error.
-func resolveSystemPrompt(cfg *Config) error {
-	agent := &cfg.Agent
-	if agent.SystemPrompt != "" && agent.SystemPromptFile != "" {
-		return errors.New("setting both system_prompt and system_prompt_file is not allowed: pick one")
+// readSystemPrompt applies one file's [agent] prompt keys, so that each file speaks for itself: a file may
+// set system_prompt or system_prompt_file but not both, and whichever it sets replaces what a lower file
+// decided, so a project's prompt file wins over the user's inline prompt rather than colliding with it.
+//
+// The file is read now, while it is known which configuration named it: a relative path is found beside
+// that configuration rather than wherever the program happened to start. A project's file is read through
+// a root confined to the project's directory, because a cloned repository could otherwise name any file
+// the user can read (a key, a token) and have it sent to the model provider as the prompt.
+func readSystemPrompt(cfg *Config, meta toml.MetaData, path string, project bool) error {
+	inline := meta.IsDefined("agent", "system_prompt")
+	named := meta.IsDefined("agent", "system_prompt_file")
+	if inline && named {
+		return fmt.Errorf("%s: %w", path, ErrTwoSystemPrompts)
 	}
-	path := agent.SystemPromptFile
-	if path == "" {
+	if !named {
 		return nil
 	}
-	body, err := os.ReadFile(path) //nolint:gosec // G304: the path is named by the user’s own configuration
+	file := cfg.Agent.SystemPromptFile
+	cfg.Agent.SystemPromptFile = ""
+	if file == "" {
+		// An empty name says "no file": the built-in prompt, as an empty system_prompt would.
+		cfg.Agent.SystemPrompt = ""
+		return nil
+	}
+	body, err := readPromptFile(filepath.Dir(path), file, project)
 	if err != nil {
-		return fmt.Errorf("reading system_prompt_file %s: %w", path, err)
+		return fmt.Errorf("%s: reading system_prompt_file %s: %w", path, file, err)
 	}
-	agent.SystemPrompt = string(body)
-	agent.SystemPromptFile = ""
-	if strings.TrimSpace(agent.SystemPrompt) == "" {
-		return fmt.Errorf("system_prompt_file %s is empty", path)
+	if strings.TrimSpace(string(body)) == "" {
+		return fmt.Errorf("%s: system_prompt_file %s is empty", path, file)
 	}
+	cfg.Agent.SystemPrompt = string(body)
 	return nil
+}
+
+// readPromptFile reads a prompt file named by the configuration in dir. A user's file may be anywhere; a
+// project's must be inside the project.
+func readPromptFile(dir, file string, project bool) ([]byte, error) {
+	if !project {
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(dir, file)
+		}
+		return os.ReadFile(file) //nolint:gosec // G304: the user's own configuration names the file
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return root.ReadFile(file)
 }
 
 // UserGlobalKeys are the settings only the user's own configuration may decide: a cloned

@@ -3,30 +3,24 @@ package agent_test
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"pretty-reasonix/internal/agent"
-	"pretty-reasonix/internal/config"
 	"pretty-reasonix/internal/contract/provider"
-	"pretty-reasonix/internal/model"
 	"pretty-reasonix/internal/session"
 )
 
-// recordingController builds a controller whose transcript starts with one user message and returns
-// the provider so requests can be asserted on.
-func recordingController(t *testing.T, prompt string) (*agent.Controller, *scriptedProvider) {
+// promptController builds a controller with the given system prompt ("" for the built-in one) and a
+// provider that answers twice.
+func promptController(t *testing.T, prompt string) (*agent.Controller, *scriptedProvider) {
 	t.Helper()
-	p := &scriptedProvider{answers: [][]provider.Chunk{
-		textAnswer("answer one"),
-		textAnswer("answer two"),
-	}}
-	transcript := &session.Transcript{}
-	transcript.Append(session.Message{ID: "u1", Role: provider.RoleUser, Content: "hello"})
+	p := &scriptedProvider{answers: [][]provider.Chunk{textAnswer("answer one"), textAnswer("answer two")}}
 	c, err := agent.NewController(agent.Deps{
 		Provider:     p,
-		Transcript:   transcript,
+		Transcript:   &session.Transcript{},
 		Sink:         &recorder{},
-		Policy:       agent.Policy{Model: model.Model{Provider: "scripted", Name: "m"}, Preset: agent.PresetBalanced, Sandbox: config.Sandbox{}},
+		Policy:       policyWith(agent.PresetBalanced),
 		SystemPrompt: prompt,
 	})
 	if err != nil {
@@ -35,67 +29,66 @@ func recordingController(t *testing.T, prompt string) (*agent.Controller, *scrip
 	return c, p
 }
 
-func TestBuiltInPromptIsTheFirstMessageOfEveryRequest(t *testing.T) {
-	t.Parallel()
-	c, p := recordingController(t, "")
-
-	if _, err := c.Round(context.Background(), "turn-1", c.Policy(), 1); err != nil {
-		t.Fatalf("Round: %v", err)
+// twoTurns runs two whole turns and returns the two requests the model saw.
+func twoTurns(t *testing.T, c *agent.Controller, p *scriptedProvider) []provider.Request {
+	t.Helper()
+	for _, text := range []string{"first", "second"} {
+		control, err := c.Run(context.Background(), agent.TurnInput{Text: text})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		<-control.Done()
 	}
-
-	seen := p.seen()
-	if len(seen) != 1 {
-		t.Fatalf("%d requests, want 1", len(seen))
-	}
-	if seen[0].Messages[0].Role != provider.RoleSystem {
-		t.Errorf("first message role is %q, want system", seen[0].Messages[0].Role)
-	}
-	if seen[0].Messages[0].Content == "" {
-		t.Error("the system prompt is empty")
-	}
-}
-
-func TestSystemPromptReplacesTheBuiltInPrompt(t *testing.T) {
-	t.Parallel()
-	c, p := recordingController(t, "you are terse")
-
-	if _, err := c.Round(context.Background(), "turn-1", c.Policy(), 1); err != nil {
-		t.Fatalf("Round: %v", err)
-	}
-
-	seen := p.seen()
-	if seen[0].Messages[0].Role != provider.RoleSystem {
-		t.Fatalf("first message role is %q, want system", seen[0].Messages[0].Role)
-	}
-	if seen[0].Messages[0].Content != "you are terse" {
-		t.Errorf("first message is %q, want the configured prompt", seen[0].Messages[0].Content)
-	}
-}
-
-func TestTwoConsecutiveRequestsShareAByteEqualPrefix(t *testing.T) {
-	t.Parallel()
-	c, p := recordingController(t, "")
-
-	// Two rounds: the transcript grows between them, so the prefix is the only part that can match.
-	if _, err := c.Round(context.Background(), "turn-1", c.Policy(), 1); err != nil {
-		t.Fatalf("Round 1: %v", err)
-	}
-	if _, err := c.Round(context.Background(), "turn-1", c.Policy(), 2); err != nil {
-		t.Fatalf("Round 2: %v", err)
-	}
-
 	seen := p.seen()
 	if len(seen) != 2 {
-		t.Fatalf("%d requests, want 2", len(seen))
+		t.Fatalf("%d requests, want one per turn", len(seen))
 	}
-	if seen[0].Messages[0].Content != seen[1].Messages[0].Content {
-		t.Errorf("system prompt differs across turns: %q vs %q", seen[0].Messages[0].Content, seen[1].Messages[0].Content)
+	return seen
+}
+
+// TestTheSystemPromptLeadsEveryRequestUnchanged is E4-T15's third criterion: the prompt is the first
+// message of every request, and two consecutive turns share a byte-equal prefix, so a provider's cache
+// keeps hitting. The second request is the first one plus what the first turn added.
+func TestTheSystemPromptLeadsEveryRequestUnchanged(t *testing.T) {
+	t.Parallel()
+	c, p := promptController(t, "")
+	seen := twoTurns(t, c, p)
+
+	for i, request := range seen {
+		first := request.Messages[0]
+		if first.Role != provider.RoleSystem || first.Content == "" {
+			t.Fatalf("request %d starts with a %s message %q, want the system prompt", i+1, first.Role, first.Content)
+		}
 	}
 	n := len(seen[0].Messages)
-	if len(seen[1].Messages) < n {
-		t.Fatalf("second request has %d messages, want at least the first's %d", len(seen[1].Messages), n)
+	if len(seen[1].Messages) <= n || !reflect.DeepEqual(seen[0].Messages, seen[1].Messages[:n]) {
+		t.Errorf("the second turn's request does not begin with the first's:\nfirst:  %+v\nsecond: %+v",
+			seen[0].Messages, seen[1].Messages)
 	}
-	if !reflect.DeepEqual(seen[0].Messages, seen[1].Messages[:n]) {
-		t.Errorf("prefix differs:\nfirst:  %+v\nsecond: %+v", seen[0].Messages, seen[1].Messages[:n])
+}
+
+// TestAConfiguredPromptReplacesTheBuiltIn is the second criterion, at the controller: the configured
+// prompt is sent instead, and it is the only system message.
+func TestAConfiguredPromptReplacesTheBuiltIn(t *testing.T) {
+	t.Parallel()
+	c, p := promptController(t, "you are terse")
+	seen := twoTurns(t, c, p)
+
+	var system []string
+	for _, m := range seen[1].Messages {
+		if m.Role == provider.RoleSystem {
+			system = append(system, m.Content)
+		}
+	}
+	if !reflect.DeepEqual(system, []string{"you are terse"}) {
+		t.Errorf("system messages = %q, want only the configured prompt", system)
+	}
+}
+
+// TestTheBuiltInPromptNamesTheWorkspace: the model is told where it is working.
+func TestTheBuiltInPromptNamesTheWorkspace(t *testing.T) {
+	t.Parallel()
+	if got := agent.BuiltInSystemPrompt("/work/project"); !strings.Contains(got, "Workspace root: /work/project\n") {
+		t.Errorf("the built-in prompt does not name the workspace:\n%s", got)
 	}
 }

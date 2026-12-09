@@ -25,6 +25,10 @@ import (
 // a message (rules [#50], [#51]).
 var ErrMalformed = errors.New("malformed configuration")
 
+// ErrTwoSystemPrompts reports a file that sets both system_prompt and system_prompt_file. Neither silently
+// winning is the point: a person who wrote both meant one of them, and the program cannot tell which.
+var ErrTwoSystemPrompts = errors.New("system_prompt and system_prompt_file are both set: keep one")
+
 // Config is the whole configuration file.
 type Config struct {
 	// DefaultModel names the provider, or provider/model, a session starts with.
@@ -61,8 +65,11 @@ type UI struct {
 
 // Agent holds the loop's own settings.
 type Agent struct {
-	// SystemPrompt replaces the built-in prompt. SystemPromptFile loads the prompt
-	// from a file at load time. Setting both is a config error, not a precedence.
+	// SystemPrompt replaces the built-in prompt. SystemPromptFile names a file to read
+	// it from instead, relative to the configuration that names it; a project's must be
+	// inside the project. One file setting both is an error (ErrTwoSystemPrompts); a
+	// higher file setting either replaces what a lower one set. Load reads the file and
+	// leaves its text in SystemPrompt, so SystemPromptFile is always empty after it.
 	SystemPrompt     string `toml:"system_prompt"`      // ""
 	SystemPromptFile string `toml:"system_prompt_file"` // ""
 	// Temperature is passed through to the provider.
