@@ -422,3 +422,34 @@ func TestUnstreamedCommitEndsAnOpenReasoningRow(t *testing.T) {
 		t.Errorf("combined output is %q, want %q", got, want)
 	}
 }
+
+// TestAWarningEndsAnOpenReasoningRow is R8 for the one notice that reaches stderr without failing the turn: a
+// warning arriving mid-thought must start its own line rather than continue the reasoning row.
+func TestAWarningEndsAnOpenReasoningRow(t *testing.T) {
+	t.Parallel()
+	got := renderShared(
+		event.ReasoningDelta{TurnID: "t", ItemID: "i", Text: "thinking"},
+		event.Notice{Level: event.NoticeWarn, Code: event.CodeSessionWriteFailed, Text: "disk full"},
+	)
+	if want := "[thinking] thinking\n[" + event.CodeSessionWriteFailed + "] disk full\n"; got != want {
+		t.Errorf("the two streams together read %q, want %q", got, want)
+	}
+}
+
+// TestPrintModeAnswersOnlyFromTheAssistant: -p holds the last assistant commit as the answer, so a commit in
+// another role arriving after it must not take its place.
+func TestPrintModeAnswersOnlyFromTheAssistant(t *testing.T) {
+	t.Parallel()
+	stdout, _, _ := renderQuiet(
+		event.MessageCommitted{TurnID: "t", ItemID: "i", Message: provider.Message{
+			Role: provider.RoleAssistant, Content: "the answer",
+		}},
+		event.MessageCommitted{TurnID: "t", ItemID: "j", Message: provider.Message{
+			Role: provider.RoleUser, Content: "not an answer",
+		}},
+		event.TurnDone{TurnID: "t", Status: event.StatusDone},
+	)
+	if stdout != "the answer\n" {
+		t.Errorf("stdout is %q, want only the assistant's answer", stdout)
+	}
+}
