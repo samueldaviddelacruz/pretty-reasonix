@@ -431,7 +431,7 @@ One user turn, with the authority split made explicit:
 Run(ctx, input):
   turn := beginTurn()                    # reset turn state; freeze model/effort/preset
   policy := policy.Derive(input)          # DETERMINISTIC; frozen for the whole turn
-  append(userTurn(input) + policy.Block)  # the block is host-authored, marked as such
+  append(recovery.Block, policy.Block, userTurn(input))  # host blocks first, input last; blocks are host-authored
   for step := 0; step < maxSteps; step++:
       req   := buildRequest(messages, toolSchemas)   # cache-stable prefix
       chunks := provider.Stream(ctx, req)
@@ -449,6 +449,7 @@ Run(ctx, input):
 Host-side rules inside the loop:
 
 - **Batching.** A batch is cut at the first `DecisionBarrier` tool; then partitioned into *contiguous* parallelisable runs (read-only, not sequential) executed with `maxParallel = 8`, with writers, unknowns and sequential tools executed serially so write-before-read provider order is preserved. The parallel run uses `golang.org/x/sync/errgroup` (rule [#73]) and writes results **by index into a pre-sized slice**, never by appending from goroutines (rule [#69]).
+- **Host blocks precede the input.** The recovery record and the execution-policy block are host-authored and are recorded *before* the person's input, so the request the model receives ends on what was asked — models weight the end of the prompt heavily, and bookkeeping after the ask buries it.
 - **Interruption.** `ctx` threads everywhere; a cancelled turn writes a bounded recovery record that is folded into the *next* user turn, so the user's next message does not start from amnesia.
 - **Retries.** Provider-level retry replays the *identical frozen request* — no synthetic messages — with exponential backoff and jitter, bounded. A mid-stream cut surfaces as a typed `StreamInterruptedError` the loop may replay once.
 - **Idle watchdog.** A silent stream for `idle_timeout_seconds` (default 300) is treated as dropped.

@@ -190,8 +190,8 @@ func (c *Controller) Run(ctx context.Context, input TurnInput) (TurnControl, err
 	return running, nil
 }
 
-// run is the turn itself. Until the loop lands it does what a seam honestly can: it records what was
-// asked, appends the policy it was authorised under, and says the turn is over.
+// run is the turn itself. It records the host's blocks — the recovery record and the policy the turn
+// was authorised under — then what was asked, so the request ends on the thing the model was asked to do.
 func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, policy Policy) {
 	defer func() {
 		c.mu.Lock()
@@ -200,19 +200,11 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 		running.finish()
 	}()
 
-	c.record(session.Message{
-		ID:   running.id + "/input",
-		Role: provider.RoleUser,
-		// RawContent is what arrived, Content is what the model should read. Until something rewrites
-		// one into the other they are the same, and the record keeps both slots so that stays true
-		// when it changes.
-		Content:    input.Text,
-		RawContent: input.Text,
-	})
 	c.sink.Emit(event.TurnStarted{TurnID: running.id, Input: input.Text})
 
-	// A record left by an earlier turn goes in before this one's answer is requested, so the model starts
-	// the turn knowing what the last one was doing rather than asking the person to explain again.
+	// Host-authored blocks come before the person's input, so the request the model reads ends on
+	// the thing it was asked to do: models weight the end of the prompt heavily, and bookkeeping after
+	// the ask buries it.
 	if pending := c.takeRecovery(); pending != nil {
 		c.record(session.Message{
 			ID:           running.id + "/recovery",
@@ -222,12 +214,20 @@ func (c *Controller) run(ctx context.Context, running *turn, input TurnInput, po
 		})
 		c.sink.Emit(event.Notice{Level: event.NoticeInfo, Code: "turn.recovered", Text: pending.TurnID})
 	}
-	// Placed after the input and the policy so the record reads as context rather than as the request.
 	c.record(session.Message{
 		ID:           running.id + "/policy",
 		Role:         provider.RoleUser,
 		Content:      policy.Block(),
 		HostAuthored: true,
+	})
+	c.record(session.Message{
+		ID:   running.id + "/input",
+		Role: provider.RoleUser,
+		// RawContent is what arrived, Content is what the model should read. Until something rewrites
+		// one into the other they are the same, and the record keeps both slots so that stays true
+		// when it changes.
+		Content:    input.Text,
+		RawContent: input.Text,
 	})
 
 	// Checked before the request rather than after it: a cancelled turn must not spend a request, and
