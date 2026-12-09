@@ -61,8 +61,8 @@ type UI struct {
 
 // Agent holds the loop's own settings.
 type Agent struct {
-	// SystemPrompt replaces the built-in prompt. SystemPromptFile is the same
-	// thing read from disk, and wins when both are set.
+	// SystemPrompt replaces the built-in prompt. SystemPromptFile loads the prompt
+	// from a file at load time. Setting both is a config error, not a precedence.
 	SystemPrompt     string `toml:"system_prompt"`      // ""
 	SystemPromptFile string `toml:"system_prompt_file"` // ""
 	// Temperature is passed through to the provider.

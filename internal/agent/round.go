@@ -86,6 +86,7 @@ func (c *Controller) buildRequest(policy Policy) (provider.Request, error) {
 	if len(messages) == 0 {
 		return provider.Request{}, ErrEmptyRequest
 	}
+	messages = append([]provider.Message{{Role: provider.RoleSystem, Content: c.systemPrompt}}, messages...)
 	return provider.Request{
 		Messages: messages,
 		Tools:    c.schemas,

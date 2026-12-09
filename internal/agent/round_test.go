@@ -168,8 +168,8 @@ func TestARetryReplaysTheIdenticalRequest(t *testing.T) {
 	if !reflect.DeepEqual(seen[0], seen[1]) {
 		t.Fatalf("the retry did not replay the same request:\nfirst  %+v\nsecond %+v", seen[0], seen[1])
 	}
-	if len(seen[1].Messages) != 1 {
-		t.Errorf("the retry carried %d messages, want the one the first attempt sent", len(seen[1].Messages))
+	if len(seen[1].Messages) != len(seen[0].Messages) {
+		t.Errorf("the retry carried %d messages, want the same %d the first attempt sent", len(seen[1].Messages), len(seen[0].Messages))
 	}
 }
 

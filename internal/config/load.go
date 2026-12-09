@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strings"
 )
 
 // Flags are the settings a command line can override, and nothing more.
@@ -106,7 +107,33 @@ func Load(projectPath, userPath string, flags Flags) (*Result, error) {
 	}
 
 	flags.applyTo(cfg)
+	if err := resolveSystemPrompt(cfg); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+// resolveSystemPrompt enforces the system_prompt rules at load time: the prompt is read
+// from a file now, not at request time, and setting both keys is a configuration error.
+func resolveSystemPrompt(cfg *Config) error {
+	agent := &cfg.Agent
+	if agent.SystemPrompt != "" && agent.SystemPromptFile != "" {
+		return errors.New("setting both system_prompt and system_prompt_file is not allowed: pick one")
+	}
+	path := agent.SystemPromptFile
+	if path == "" {
+		return nil
+	}
+	body, err := os.ReadFile(path) //nolint:gosec // G304: the path is named by the user’s own configuration
+	if err != nil {
+		return fmt.Errorf("reading system_prompt_file %s: %w", path, err)
+	}
+	agent.SystemPrompt = string(body)
+	agent.SystemPromptFile = ""
+	if strings.TrimSpace(agent.SystemPrompt) == "" {
+		return fmt.Errorf("system_prompt_file %s is empty", path)
+	}
+	return nil
 }
 
 // UserGlobalKeys are the settings only the user's own configuration may decide: a cloned

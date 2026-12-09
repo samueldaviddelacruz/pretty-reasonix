@@ -171,10 +171,15 @@ func Build(options Options) (*Run, error) {
 		return nil, openErr
 	}
 
+	systemPrompt := loaded.Config.Agent.SystemPrompt
+	if systemPrompt == "" {
+		systemPrompt = agent.BuiltInSystemPrompt(workspace)
+	}
 	controller, err := agent.NewController(agent.Deps{
-		Provider:   built,
-		Transcript: transcript,
-		Sink:       options.Sink,
+		Provider:     built,
+		Transcript:   transcript,
+		Sink:         options.Sink,
+		SystemPrompt: systemPrompt,
 		Policy: agent.Policy{
 			Model:       resolved,
 			Effort:      effort,
