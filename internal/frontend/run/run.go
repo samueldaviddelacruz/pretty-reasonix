@@ -199,10 +199,14 @@ type printer struct {
 	stdout io.Writer
 	stderr io.Writer
 	failed bool
-	// streamed records that a delta is on screen without a line ending yet.
+	// streamed records that a text delta is on stdout without a line ending yet.
 	streamed bool
+	// reasoningOpen records that a reasoning row is on stderr without a line ending yet.
+	reasoningOpen bool
 	// quiet is --print: the answer and nothing else, so the output can be piped somewhere that parses it.
 	quiet bool
+	// lastAssistant is the most recent assistant MessageCommitted, held for the answer.
+	lastAssistant *provider.Message
 }
 
 // Emit renders one event.
@@ -213,25 +217,34 @@ type printer struct {
 //
 // stderr is reserved for what a person must act on. A notice at informational level is a row like any other, and
 // putting it on the error stream would make `prx run > answer.txt` produce an empty file and a wall of noise.
+//
+// Under --print the answer is the only thing stdout receives, and it is written once, when the turn ends
+// (event.TurnDone with StatusDone), built from the final MessageCommitted — never from the deltas.
 func (p *printer) Emit(e event.Event) {
 	switch typed := e.(type) {
 	case event.TextDelta:
 		if p.quiet {
 			return
 		}
+		p.endReasoningRow()
 		_, _ = fmt.Fprint(p.stdout, typed.Text)
 		p.streamed = true
 	case event.ReasoningDelta:
 		if p.quiet {
 			return
 		}
-		_, _ = fmt.Fprint(p.stdout, typed.Text)
-		p.streamed = true
+		p.endRow()
+		if !p.reasoningOpen {
+			_, _ = fmt.Fprint(p.stderr, "[thinking] ")
+			p.reasoningOpen = true
+		}
+		_, _ = fmt.Fprint(p.stderr, typed.Text)
 	case event.ToolResult:
 		if p.quiet {
 			return
 		}
 		p.endRow()
+		p.endReasoningRow()
 		outcome := "ok"
 		switch {
 		case typed.Err != nil:
@@ -244,6 +257,13 @@ func (p *printer) Emit(e event.Event) {
 		if typed.Message.Role != provider.RoleAssistant {
 			return
 		}
+		msg := typed.Message
+		p.lastAssistant = &msg
+		if p.quiet {
+			// The answer is held until the turn ends; it is never printed here.
+			return
+		}
+		p.endReasoningRow()
 		if p.streamed {
 			// Already on screen, token by token.
 			p.endRow()
@@ -252,6 +272,8 @@ func (p *printer) Emit(e event.Event) {
 		_, _ = fmt.Fprintln(p.stdout, typed.Message.Content)
 	case event.Notice:
 		if typed.Level == event.NoticeError {
+			p.endRow()
+			p.endReasoningRow()
 			_, _ = fmt.Fprintf(p.stderr, "[%s] %s\n", typed.Code, typed.Text)
 			p.failed = true
 			return
@@ -261,6 +283,7 @@ func (p *printer) Emit(e event.Event) {
 			// it goes to stderr as it arrives, under --print too. It does not fail the turn: the answer is still good,
 			// and whatever the warning costs is for the end of the run to judge.
 			p.endRow()
+			p.endReasoningRow()
 			_, _ = fmt.Fprintf(p.stderr, "[%s] %s\n", typed.Code, typed.Text)
 			return
 		}
@@ -268,13 +291,34 @@ func (p *printer) Emit(e event.Event) {
 			return
 		}
 		p.endRow()
+		p.endReasoningRow()
 		_, _ = fmt.Fprintf(p.stdout, "[%s] %s\n", typed.Code, typed.Text)
 	case event.TurnDone:
 		p.endRow()
+		p.endReasoningRow()
 		if typed.Status != event.StatusDone {
 			p.failed = true
+			return
+		}
+		if p.quiet {
+			p.printFinalAnswer()
 		}
 	}
+}
+
+// printFinalAnswer writes the answer under --print: the Content of the last assistant MessageCommitted, once,
+// when the turn ends well and the last commit was an answer (no tool calls, non-empty content).
+func (p *printer) printFinalAnswer() {
+	if p.lastAssistant == nil {
+		return
+	}
+	if len(p.lastAssistant.ToolCalls) > 0 {
+		return
+	}
+	if p.lastAssistant.Content == "" {
+		return
+	}
+	_, _ = fmt.Fprintln(p.stdout, p.lastAssistant.Content)
 }
 
 // endRow finishes a streamed line if one is open, so no row runs into the next.
@@ -282,5 +326,13 @@ func (p *printer) endRow() {
 	if p.streamed {
 		_, _ = fmt.Fprintln(p.stdout)
 		p.streamed = false
+	}
+}
+
+// endReasoningRow finishes an open reasoning row, so it ends before anything is written to either stream.
+func (p *printer) endReasoningRow() {
+	if p.reasoningOpen {
+		_, _ = fmt.Fprintln(p.stderr)
+		p.reasoningOpen = false
 	}
 }

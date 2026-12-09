@@ -201,6 +201,18 @@ models = ["scripted-model"]
 		t.Fatalf("headless printer output = %q, want %q", stdout, "first text\n[tool] ok\nsecond text\n")
 	}
 
+	// Feed the same recorded events to the headless printer with quiet set, and assert stdout is
+	// exactly the final answer: the events come from the real controller, so this is the point of
+	// this file.
+	var qOut, qErr strings.Builder
+	q := &printer{stdout: &qOut, stderr: &qErr, quiet: true}
+	for _, e := range events {
+		q.Emit(e)
+	}
+	if stdout := qOut.String(); stdout != "second text\n" {
+		t.Fatalf("quiet headless printer output = %q, want %q", stdout, "second text\n")
+	}
+
 	// Feed the same recorded events to the TUI reducer, one at a time, and check the streamed text
 	// reaches a row before the commit: a frontend that renders deltas is only a preview of the commit.
 	r := tui.NewReducer()
