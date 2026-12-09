@@ -103,6 +103,14 @@ var mutants = []mutant{
 		mustFail: "TestAPresetChangeCannotAlterTheTurnThatIsRunning",
 	},
 	{
+		name:     "a second Ctrl-C asks a stopping turn again instead of quitting",
+		pkg:      "internal/frontend/tui",
+		source:   "internal/frontend/tui/tui.go",
+		old:      "if m.animating && !m.stopping {",
+		new:      "if m.animating {",
+		mustFail: "TestASecondCtrlCQuitsATurnThatHasNotStopped",
+	},
+	{
 		name:     "the documented context window becomes a guess",
 		pkg:      "internal/model",
 		source:   "internal/model/resolve.go",

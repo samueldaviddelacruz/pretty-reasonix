@@ -9,6 +9,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+
+	"pretty-reasonix/internal/contract/event"
 )
 
 // ready makes a model sized for a terminal, which is the state key handling assumes.
@@ -159,3 +161,142 @@ func TestSendingNothingIsNotASend(t *testing.T) {
 
 // teaspace is the key code for a plain space, named so the test reads as what it types.
 const teaspace = ' '
+
+// TestEscapeCancelsARunningTurn drives real key messages: Escape with no overlay open asks the engine to stop the turn
+// and leaves the program running — the composer stays usable and the transcript shows the cancellation.
+func TestEscapeCancelsARunningTurn(t *testing.T) {
+	t.Parallel()
+	cancelled := false
+	m := ready(t, nil)
+	m.cancel = func() { cancelled = true }
+	m.Update(batchMsg{Events: []event.Event{event.TurnStarted{TurnID: "turn-0001", Input: "hi"}}})
+
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+
+	if !cancelled {
+		t.Error("Escape did not cancel the running turn")
+	}
+	if cmd != nil {
+		t.Error("Escape quit the program instead of cancelling the turn")
+	}
+	_ = next
+}
+
+// TestCtrlCCancelsATurnBeforeItQuits: the first Ctrl-C during a turn cancels it; only an idle Ctrl-C quits.
+func TestCtrlCCancelsATurnBeforeItQuits(t *testing.T) {
+	t.Parallel()
+	cancelled := false
+	m := ready(t, nil)
+	m.cancel = func() { cancelled = true }
+	m.Update(batchMsg{Events: []event.Event{event.TurnStarted{TurnID: "turn-0001", Input: "hi"}}})
+
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}); cmd != nil {
+		t.Error("Ctrl-C quit the program instead of cancelling the turn")
+	}
+	if !cancelled {
+		t.Error("Ctrl-C did not cancel the running turn")
+	}
+}
+
+// TestCtrlCWhileIdleQuits keeps the skeleton's original way out intact: no turn running, Ctrl-C quits.
+func TestCtrlCWhileIdleQuits(t *testing.T) {
+	t.Parallel()
+	m := ready(t, nil)
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}); cmd == nil {
+		t.Error("Ctrl-C while idle did not quit")
+	}
+}
+
+// TestACancelledTurnIsShownInTheTranscript: the reducer renders a cancelled turn's ending as a row, so the reader sees
+// why the turn stopped rather than a silent gap.
+func TestACancelledTurnIsShownInTheTranscript(t *testing.T) {
+	t.Parallel()
+	m := ready(t, nil)
+	m.Update(batchMsg{Events: []event.Event{
+		event.TurnStarted{TurnID: "turn-0001", Input: "hi"},
+		event.TurnDone{TurnID: "turn-0001", Status: event.StatusCancelled},
+	}})
+
+	found := false
+	for _, row := range m.reducer.Rows() {
+		if row.Text == "turn cancelled" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("the transcript does not show the turn as cancelled")
+	}
+}
+
+// TestEscapeWithAnOverlayOpenPopsRatherThanCancels: a modal owns the keyboard, so Escape must pop the overlay even
+// while a turn is running — cancelling the turn is for the composer-owning case.
+func TestEscapeWithAnOverlayOpenPopsRatherThanCancels(t *testing.T) {
+	t.Parallel()
+	cancelled := false
+	m := ready(t, nil)
+	m.cancel = func() { cancelled = true }
+	m.stack.Push(modal{name: "card", ownership: Modal, composer: false})
+	m.Update(batchMsg{Events: []event.Event{event.TurnStarted{TurnID: "turn-0001", Input: "hi"}}})
+
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+
+	if m.stack.Depth() != 0 {
+		t.Error("escape did not pop the overlay")
+	}
+	if cancelled {
+		t.Error("escape cancelled the turn while an overlay was open")
+	}
+}
+
+// TestASecondCtrlCQuitsATurnThatHasNotStopped: a cancelled turn can take a while to end — a tool still running, a slow
+// provider — and the person who presses Ctrl-C again means "leave now", not "ask it again".
+func TestASecondCtrlCQuitsATurnThatHasNotStopped(t *testing.T) {
+	t.Parallel()
+	cancels := 0
+	m := ready(t, nil)
+	m.cancel = func() { cancels++ }
+	m.Update(batchMsg{Events: []event.Event{event.TurnStarted{TurnID: "turn-0001", Input: "hi"}}})
+
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}); cmd != nil {
+		t.Fatal("the first Ctrl-C quit instead of cancelling")
+	}
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}); cmd == nil {
+		t.Error("the second Ctrl-C, before the turn ended, did not quit")
+	}
+	if cancels != 1 {
+		t.Errorf("cancel called %d times, want 1", cancels)
+	}
+}
+
+// TestTheNextTurnCanBeCancelledAgain: the stopping state belongs to one turn, so a turn started after a cancelled one
+// is cancelled by its first Ctrl-C, not quit.
+func TestTheNextTurnCanBeCancelledAgain(t *testing.T) {
+	t.Parallel()
+	m := ready(t, nil)
+	m.cancel = func() {}
+	m.Update(batchMsg{Events: []event.Event{event.TurnStarted{TurnID: "turn-0001", Input: "hi"}}})
+	m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	m.Update(batchMsg{Events: []event.Event{
+		event.TurnDone{TurnID: "turn-0001", Status: event.StatusCancelled},
+		event.TurnStarted{TurnID: "turn-0002", Input: "again"},
+	}})
+
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}); cmd != nil {
+		t.Error("the first Ctrl-C of the next turn quit instead of cancelling it")
+	}
+}
+
+// TestEscapeWhileIdleDoesNothing: with no overlay and no turn there is nothing for Escape to cancel, and it must not
+// fall through to leaving — Ctrl-C is the way out.
+func TestEscapeWhileIdleDoesNothing(t *testing.T) {
+	t.Parallel()
+	cancelled := false
+	m := ready(t, nil)
+	m.cancel = func() { cancelled = true }
+	if _, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape}); cmd != nil {
+		t.Error("Escape while idle returned a command; it must not quit")
+	}
+	if cancelled {
+		t.Error("Escape while idle cancelled a turn that is not running")
+	}
+}
