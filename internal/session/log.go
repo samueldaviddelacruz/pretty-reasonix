@@ -24,6 +24,14 @@ var (
 	ErrChainBroken = errors.New("the append does not continue the log")
 	// ErrSessionClosed reports a message appended after the session was finished.
 	ErrSessionClosed = errors.New("the session has already been closed")
+	// ErrCanonicalWrite reports a failure of the canonical view after the event log was committed. The record is
+	// on disk, so the caller must not roll back the revision or the length; the error is returned only so the
+	// caller can report that the view is incomplete.
+	ErrCanonicalWrite = errors.New("the canonical transcript could not be written")
+	// errLogUnusable reports a log one of whose files could not be truncated back to its prior length after a failed
+	// write. No further append or replace can be trusted to leave the files and the counters in agreement, so every
+	// later call returns this without touching them.
+	errLogUnusable = errors.New("the log is unusable after a failed truncation")
 )
 
 // SchemaVersion is the record format this writer produces.
@@ -52,16 +60,32 @@ type Record struct {
 	Reason        string    `json:"reason,omitempty"`
 }
 
+// file is the subset of *os.File the log uses, so a test can inject a file that fails on demand.
+type file interface {
+	Write([]byte) (int, error)
+	Sync() error
+	Truncate(int64) error
+	Close() error
+}
+
 // Log writes a transcript twice: an event log that can be replayed, and a canonical `.jsonl` that anything can read.
 //
 // Both are appended, never rewritten, because both are line-oriented and a conversation only ever grows. Two files
 // rather than one because they answer different questions — the canonical one is "what was said", the event log is
 // "how it got here", including the replacements a canonical file cannot show.
 type Log struct {
-	events    *os.File
-	canonical *os.File
+	events    file
+	canonical file
 	revision  int
 	length    int
+	// eventLen is the byte length of the event log as of the last committed record. O_APPEND means a later write
+	// always lands at the end, so after a failed write this is the only length the file can be truncated back to.
+	eventLen int64
+	// canonicalLen is the same for the canonical view. O_APPEND has the same consequence there.
+	canonicalLen int64
+	// unusable is set when a truncation after a failed write could not be performed. Every later Append or Replace
+	// returns it without writing, because the counters and the file can no longer be trusted to agree.
+	unusable error
 }
 
 // CreateLog opens both files for appending, creating them owner-only.
@@ -80,12 +104,27 @@ func CreateLog(eventsPath, canonicalPath string) (*Log, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening the event log: %w", err)
 	}
+	info, err := events.Stat()
+	if err != nil {
+		_ = events.Close()
+		return nil, fmt.Errorf("reading the event log: %w", err)
+	}
 	canonical, err := os.OpenFile(canonicalPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // G304: as above
 	if err != nil {
 		_ = events.Close()
 		return nil, fmt.Errorf("opening the canonical transcript: %w", err)
 	}
-	return &Log{events: events, canonical: canonical, revision: revision, length: length}, nil
+	canonicalInfo, err := canonical.Stat()
+	if err != nil {
+		_ = events.Close()
+		_ = canonical.Close()
+		return nil, fmt.Errorf("reading the canonical transcript: %w", err)
+	}
+	return &Log{
+		events: events, canonical: canonical,
+		revision: revision, length: length,
+		eventLen: info.Size(), canonicalLen: canonicalInfo.Size(),
+	}, nil
 }
 
 // chainOf reads the revision and message count an existing log ends at.
@@ -133,6 +172,9 @@ func chainOf(eventsPath string) (int, int, error) {
 // record means something was lost between them, and a reader that silently accepted it would answer questions about
 // a conversation that never happened.
 func (l *Log) Append(message Message) error {
+	if l.unusable != nil {
+		return l.unusable
+	}
 	// An empty content is ordinary rather than refused: a tool-only round commits an assistant message with no prose,
 	// and a tool that printed nothing produces an empty result. Refusing it stopped the log for the rest of the
 	// session, which is a far worse outcome than a record whose digest covers nothing.
@@ -149,7 +191,13 @@ func (l *Log) Append(message Message) error {
 		ContentDigest: digest,
 	}
 	if err := l.write(record); err != nil {
-		l.revision-- // the caller may retry, and a revision that skipped would break the next chain check
+		// Only an event-log failure rolls the counters back: the record is not on disk, so the next append must
+		// reuse the revision and index it would have taken. A canonical failure commits the record.
+		if errors.Is(err, ErrCanonicalWrite) {
+			l.length++
+		} else {
+			l.revision--
+		}
 		return err
 	}
 	l.length++
@@ -162,6 +210,9 @@ func (l *Log) Append(message Message) error {
 // revision it supersedes. Replaying the log therefore reproduces the transcript as it stood, and still shows that a
 // rewrite happened.
 func (l *Log) Replace(messages []Message) error {
+	if l.unusable != nil {
+		return l.unusable
+	}
 	l.revision++
 	record := Record{
 		SchemaVersion: SchemaVersion,
@@ -172,6 +223,8 @@ func (l *Log) Replace(messages []Message) error {
 		Messages:      messages,
 		Reason:        "compaction",
 	}
+	// Replace never reaches the canonical view (it cannot show a replacement), so a write error is always an
+	// event-log failure and the record is not on disk: the revision rolls back.
 	if err := l.write(record); err != nil {
 		l.revision--
 		return err
@@ -192,27 +245,83 @@ func (l *Log) write(record Record) error {
 	}
 	line = append(line, '\n')
 
-	if _, err := l.events.Write(line); err != nil {
+	// The event log is the record, so it is written first and every failure here means the record is gone. The
+	// truncation is what makes that true: O_APPEND lands the write at the end of the file, so only the pre-write
+	// length is a safe boundary to return to.
+	preLen := l.eventLen
+	written, err := l.events.Write(line)
+	if err != nil || written != len(line) {
+		if err == nil {
+			err = fmt.Errorf("wrote %d of %d bytes", written, len(line))
+		}
+		l.recoverEventLog(preLen)
 		return fmt.Errorf("appending to the event log: %w", err)
 	}
 	if err := l.events.Sync(); err != nil {
+		l.recoverEventLog(preLen)
 		return fmt.Errorf("flushing the event log: %w", err)
 	}
+	l.eventLen = preLen + int64(len(line))
 
-	// The canonical file cannot show a replacement, so it only ever records appends. It is a view, not the record.
-	if record.Type == RecordAppend && len(record.Messages) == 1 {
-		canonical, marshalErr := json.Marshal(record.Messages[0])
-		if marshalErr != nil {
-			return fmt.Errorf("encoding the canonical message: %w", marshalErr)
-		}
-		if _, err := l.canonical.Write(append(canonical, '\n')); err != nil {
-			return fmt.Errorf("appending to the canonical transcript: %w", err)
-		}
-		if err := l.canonical.Sync(); err != nil {
-			return fmt.Errorf("flushing the canonical transcript: %w", err)
-		}
+	// The canonical file cannot show a replacement, so it only ever records appends. It is a view, not the record:
+	// a failure here must not roll the committed record back, only be reported.
+	if record.Type != RecordAppend || len(record.Messages) != 1 {
+		return nil
 	}
+	return l.writeCanonical(record)
+}
+
+// writeCanonical puts one appended message into the canonical view.
+//
+// A short write leaves a fragment behind that would glue the next line onto it, so the view is truncated back to
+// its pre-write length the same way the event log is. If that truncation fails, the view cannot be trusted to
+// agree with the record either, so the log is marked unusable — the same treatment the event log gets when its own
+// truncation fails. The event log stays committed; later calls refuse rather than write onto a view that is known
+// to be corrupt.
+func (l *Log) writeCanonical(record Record) error {
+	canonical, marshalErr := json.Marshal(record.Messages[0])
+	if marshalErr != nil {
+		return fmt.Errorf("%w: %w", ErrCanonicalWrite, marshalErr)
+	}
+	canonical = append(canonical, '\n')
+	preCanonical := l.canonicalLen
+	written, err := l.canonical.Write(canonical)
+	if err != nil || written != len(canonical) {
+		if err == nil {
+			err = fmt.Errorf("wrote %d of %d bytes", written, len(canonical))
+		}
+		l.recoverCanonical(preCanonical)
+		return fmt.Errorf("%w: appending to the canonical transcript: %w", ErrCanonicalWrite, err)
+	}
+	if err := l.canonical.Sync(); err != nil {
+		l.recoverCanonical(preCanonical)
+		return fmt.Errorf("%w: flushing the canonical transcript: %w", ErrCanonicalWrite, err)
+	}
+	l.canonicalLen = preCanonical + int64(len(canonical))
 	return nil
+}
+
+// recoverEventLog truncates the event log back to preLen after a failed write.
+//
+// If the truncation fails, the log can no longer be trusted to agree with its counters, so every later append or
+// replace is refused. The truncation error is deliberately swallowed here: the write error is what the caller needs
+// to know, and the unusable flag is what the next call needs to see.
+func (l *Log) recoverEventLog(preLen int64) {
+	if err := l.events.Truncate(preLen); err != nil {
+		l.unusable = fmt.Errorf("%w: %w", errLogUnusable, err)
+		return
+	}
+	l.eventLen = preLen
+}
+
+// recoverCanonical truncates the canonical view back to preLen after a failed write, and marks the log unusable when
+// it cannot (writeCanonical says why).
+func (l *Log) recoverCanonical(preLen int64) {
+	if err := l.canonical.Truncate(preLen); err != nil {
+		l.unusable = fmt.Errorf("%w: %w", errLogUnusable, err)
+		return
+	}
+	l.canonicalLen = preLen
 }
 
 // Close releases both files.
