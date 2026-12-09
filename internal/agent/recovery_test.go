@@ -149,3 +149,123 @@ func TestAFailedTurnAlsoLeavesARecord(t *testing.T) {
 		t.Errorf("a failed turn was rendered as an interruption:\n%s", record.Render())
 	}
 }
+
+// cancellingProvider blocks on its first request, answers its second, and records every request it
+// receives, so the request of the turn after a cancelled one can be asserted on.
+type cancellingProvider struct {
+	once     sync.Once
+	entered  chan struct{}
+	mu       sync.Mutex
+	requests []provider.Request
+}
+
+func (*cancellingProvider) Name() string { return "cancelling" }
+
+func (p *cancellingProvider) Stream(ctx context.Context, request provider.Request) (<-chan provider.Chunk, error) {
+	p.mu.Lock()
+	p.requests = append(p.requests, request)
+	p.mu.Unlock()
+	block := false
+	p.once.Do(func() {
+		block = true
+		close(p.entered)
+	})
+	if !block {
+		chunks := make(chan provider.Chunk, 2)
+		chunks <- provider.TextChunk{Text: "ok"}
+		chunks <- provider.DoneChunk{}
+		close(chunks)
+		return chunks, nil
+	}
+	chunks := make(chan provider.Chunk)
+	go func() {
+		<-ctx.Done()
+		close(chunks)
+	}()
+	return chunks, nil
+}
+
+func (p *cancellingProvider) seen() []provider.Request {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]provider.Request(nil), p.requests...)
+}
+
+// TestARecoveryRecordPrecedesTheNextInput is E4-T17's recovery criterion: the record of the turn that
+// was interrupted is host-authored, and it lands before the next turn's input, never after it.
+func TestARecoveryRecordPrecedesTheNextInput(t *testing.T) {
+	t.Parallel()
+	p := &cancellingProvider{entered: make(chan struct{})}
+	sink := &recorder{}
+	c, err := agent.NewController(agent.Deps{
+		Provider:   p,
+		Transcript: &session.Transcript{},
+		Sink:       sink,
+		Policy:     policyWith(agent.PresetBalanced),
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	first, err := c.Run(context.Background(), agent.TurnInput{Text: "rewrite the parser"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	<-p.entered
+	first.Cancel()
+	<-first.Done()
+
+	second, err := c.Run(context.Background(), agent.TurnInput{Text: "carry on"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	<-second.Done()
+
+	seen := p.seen()
+	if len(seen) != 2 {
+		t.Fatalf("%d requests, want one per turn", len(seen))
+	}
+	request := seen[1]
+
+	messages := c.Messages()
+	positions := requestPositions(messages)
+
+	inputIdx := -1
+	for i, m := range messages {
+		if m.ID == "turn-0002/input" {
+			inputIdx = positions[i]
+			assertRequestMessage(t, request, positions[i], m)
+		}
+	}
+	if inputIdx == -1 {
+		t.Fatal("turn-0002/input is not in the transcript")
+	}
+
+	var recoveryIdx, policyIdx = -1, -1
+	for i, m := range messages {
+		if !strings.HasPrefix(m.ID, "turn-0002/") || !m.HostAuthored {
+			continue
+		}
+		assertRequestMessage(t, request, positions[i], m)
+		switch {
+		case strings.HasSuffix(m.ID, "/recovery"):
+			recoveryIdx = positions[i]
+		case strings.HasSuffix(m.ID, "/policy"):
+			policyIdx = positions[i]
+		}
+	}
+	if recoveryIdx == -1 {
+		t.Error("turn-0002 has no recovery record in the transcript")
+	} else if recoveryIdx >= inputIdx {
+		t.Errorf("the recovery record is at %d, at or after the input at %d", recoveryIdx, inputIdx)
+	}
+	if policyIdx == -1 {
+		t.Error("turn-0002 has no policy block in the transcript")
+	} else if policyIdx >= inputIdx {
+		t.Errorf("the policy block is at %d, at or after the input at %d", policyIdx, inputIdx)
+	}
+
+	if last := request.Messages[len(request.Messages)-1]; last.Role != provider.RoleUser || last.Content != "carry on" {
+		t.Errorf("the last message is %+v, want turn 2's input", last)
+	}
+}

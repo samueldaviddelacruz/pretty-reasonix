@@ -309,7 +309,14 @@ func TestTheNextTurnFollowsTheHighestNumberInTheLog(t *testing.T) {
 				t.Fatalf("Run: %v", err)
 			}
 			<-control.Done()
-			if got := c.Messages()[len(tc.ids)].ID; got != tc.want {
+			var got string
+			for _, m := range c.Messages()[len(tc.ids):] {
+				if strings.HasSuffix(m.ID, "/input") {
+					got = m.ID
+					break
+				}
+			}
+			if got != tc.want {
 				t.Errorf("the turn began with %q, want %q", got, tc.want)
 			}
 		})

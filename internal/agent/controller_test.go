@@ -105,10 +105,10 @@ func TestRunReportsTheTurnThroughTheSink(t *testing.T) {
 	}
 }
 
-// TestThePolicyBlockIsHostAuthoredAndAppendedToTheUserTurn is E4-T3's first criterion. Both halves
+// TestThePolicyBlockIsHostAuthoredAndPrecedesTheUserTurn is E4-T3's first criterion. Both halves
 // matter: the marker is what lets a reader tell the program's words from the person's, and the position
 // is what keeps the system prompt — the prefix a vendor caches — untouched.
-func TestThePolicyBlockIsHostAuthoredAndAppendedToTheUserTurn(t *testing.T) {
+func TestThePolicyBlockIsHostAuthoredAndPrecedesTheUserTurn(t *testing.T) {
 	t.Parallel()
 	c := newController(t, &recorder{}, policyWith(agent.PresetDelivery))
 	control, err := c.Run(context.Background(), agent.TurnInput{Text: "fix the build"})
@@ -118,17 +118,15 @@ func TestThePolicyBlockIsHostAuthoredAndAppendedToTheUserTurn(t *testing.T) {
 	<-control.Done()
 
 	messages := c.Messages()
-	// The input, the policy block, and the answer the round committed. Three is the turn now that it
-	// actually calls the model, and the block position is what matters: straight after the person words.
+	// The policy block, the input, and the answer the round committed. Three is the turn now that it
+	// actually calls the model, and the block position is what matters: the host-authored block comes
+	// before the person's words, so the request ends on what was asked.
 	if len(messages) != 3 {
-		t.Fatalf("%d messages, want the input, the policy block and the answer", len(messages))
+		t.Fatalf("%d messages, want the policy block, the input and the answer", len(messages))
 	}
-	if messages[0].Content != "fix the build" || messages[0].HostAuthored {
-		t.Errorf("the first message is %+v, want the person's words and no host marker", messages[0])
-	}
-	block := messages[1]
+	block := messages[0]
 	if !block.HostAuthored {
-		t.Error("the policy block is not marked as host-authorated")
+		t.Error("the policy block is not marked as host-authored")
 	}
 	if block.Role == provider.RoleSystem {
 		t.Error("the policy block was written into the system prompt, which is the cached prefix")
@@ -138,6 +136,9 @@ func TestThePolicyBlockIsHostAuthoredAndAppendedToTheUserTurn(t *testing.T) {
 	}
 	if !strings.Contains(block.Content, "delivery") {
 		t.Errorf("the block does not name the preset it froze: %q", block.Content)
+	}
+	if messages[1].Content != "fix the build" || messages[1].HostAuthored {
+		t.Errorf("the message after the block is %+v, want the person's words", messages[1])
 	}
 }
 
@@ -219,7 +220,14 @@ func TestARefusedNilContextLeavesTheControllerUsable(t *testing.T) {
 	}
 
 	// The refused turn never began, so it takes no number.
-	if got := c.Messages()[0].ID; got != "turn-0001/input" {
+	var got string
+	for _, m := range c.Messages() {
+		if strings.HasSuffix(m.ID, "/input") {
+			got = m.ID
+			break
+		}
+	}
+	if got != "turn-0001/input" {
 		t.Errorf("the first turn to begin is %q, want turn-0001/input", got)
 	}
 }
@@ -332,3 +340,97 @@ var (
 	_ agent.Capabilities = (*agent.Controller)(nil)
 	_ agent.Approvals    = (*agent.Controller)(nil)
 )
+
+// requestPositions maps each non-hidden transcript message to its index in request.Messages. It
+// assumes the request is the system prompt followed by every message that is not Hidden, in order.
+// It checks nothing about the request; callers assert the messages they care about at the mapped
+// positions.
+func requestPositions(messages []session.Message) map[int]int {
+	positions := make(map[int]int)
+	nonHidden := 0
+	for i, m := range messages {
+		if m.Hidden {
+			continue
+		}
+		positions[i] = nonHidden + 1 // +1: the system prompt leads the request
+		nonHidden++
+	}
+	return positions
+}
+
+// assertRequestMessage asserts that the request message at pos has the same Role and Content as
+// the transcript message m.
+func assertRequestMessage(t *testing.T, request provider.Request, pos int, m session.Message) {
+	t.Helper()
+	if pos >= len(request.Messages) {
+		t.Errorf("transcript message %q is at request position %d, but the request has only %d messages", m.ID, pos, len(request.Messages))
+		return
+	}
+	if got := request.Messages[pos]; got.Role != m.Role || got.Content != m.Content {
+		t.Errorf("request message at position %d is %+v, want role %q and content %q (transcript message %q)", pos, got, m.Role, m.Content, m.ID)
+	}
+}
+
+// TestHostBlocksPrecedeTheInputInTheRequest is E4-T17's criterion: the request the provider receives
+// ends on the person's input, with the host-authored blocks before it — never after. It runs two
+// turns and asserts on the second request, because that is where turn 1's blocks are also in the
+// request.
+func TestHostBlocksPrecedeTheInputInTheRequest(t *testing.T) {
+	t.Parallel()
+	p := &scriptedProvider{answers: [][]provider.Chunk{textAnswer("first answer"), textAnswer("second answer")}}
+	c, err := agent.NewController(agent.Deps{
+		Provider:   p,
+		Transcript: &session.Transcript{},
+		Sink:       &recorder{},
+		Policy:     policyWith(agent.PresetBalanced),
+	})
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+
+	first, err := c.Run(context.Background(), agent.TurnInput{Text: "the first ask"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	<-first.Done()
+
+	second, err := c.Run(context.Background(), agent.TurnInput{Text: "the second ask"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	<-second.Done()
+
+	seen := p.seen()
+	if len(seen) != 2 {
+		t.Fatalf("%d requests, want one per turn", len(seen))
+	}
+	request := seen[1]
+	if last := request.Messages[len(request.Messages)-1]; last.Role != provider.RoleUser || last.Content != "the second ask" {
+		t.Fatalf("the last message is %+v, want the person's second input", last)
+	}
+
+	// The request carries no ids; the transcript does. Match each host-authored message of the
+	// second turn to its place in the request by position.
+	messages := c.Messages()
+	positions := requestPositions(messages)
+
+	inputIdx := -1
+	for i, m := range messages {
+		if m.ID == "turn-0002/input" {
+			inputIdx = positions[i]
+			assertRequestMessage(t, request, positions[i], m)
+		}
+	}
+	if inputIdx == -1 {
+		t.Fatal("turn-0002/input is not in the transcript")
+	}
+	for i, m := range messages {
+		if !strings.HasPrefix(m.ID, "turn-0002/") || !m.HostAuthored {
+			continue
+		}
+		assertRequestMessage(t, request, positions[i], m)
+		if positions[i] >= inputIdx {
+			t.Errorf("host-authored %s is at request position %d, at or after the input at %d", m.ID, positions[i], inputIdx)
+		}
+	}
+}
