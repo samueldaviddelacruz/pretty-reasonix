@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"pretty-reasonix/internal/agent"
@@ -159,11 +161,26 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, config.BinaryName+" run: %s: %s: %s\n", warning.Source, warning.Key, warning.Note)
 	}
 
+	// The first SIGINT/SIGTERM cancels the turn; the run waits for Done and closes the session, then exits 1.
+	// Catching only the first signal means a second one falls back to the default disposition and the process dies
+	// immediately, as the person expects from Ctrl-C. signal.Stop is called the moment the first signal is received,
+	// before the cancel, so the window in which a second signal could be swallowed is as small as Go's signal
+	// delivery allows.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	defer signal.Stop(sigCh)
+	go func() {
+		<-sigCh
+		signal.Stop(sigCh)
+		cancel()
+	}()
 
 	// Deferred as well as explicit below: a turn that failed on the way in still opened a session, and leaving its
-	// descriptors open leaks them and loses whatever had been written.
+	// descriptors open leaks them and loses whatever had been written. The deferred Close and the explicit Close
+	// below are both intentional: Close is idempotent, and the defer covers the path where the turn never reached
+	// the explicit close.
 	defer func() {
 		if closeErr := built.Close(); closeErr != nil {
 			_, _ = fmt.Fprintf(stderr, config.BinaryName+" run: the session was not fully saved: %v\n", closeErr)
@@ -184,6 +201,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if closeErr := built.Close(); closeErr != nil {
 		_, _ = fmt.Fprintf(stderr, config.BinaryName+" run: the session was not fully saved: %v\n", closeErr)
 		sink.failed = true
+	}
+	if ctx.Err() != nil {
+		_, _ = fmt.Fprintln(stderr, config.BinaryName+" run: interrupted")
+		return 1
 	}
 	if sink.failed {
 		return 1

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -729,4 +730,71 @@ func TestHeadlessRunSendsTheSystemPrompt(t *testing.T) {
 			t.Errorf("the first message is a %s message %q, want the configured prompt", first.Role, first.Content)
 		}
 	})
+}
+
+// TestHeadlessRunExitsOneOnCtrlC sends SIGINT to a running headless run against a scripted provider that waits
+// at a gate. The run must cancel the turn, close the session, exit 1 and report the interruption, and every message
+// the turn committed must reach the log. A second SIGINT is not caught and kills the process, which cannot be
+// asserted in-process.
+//
+//nolint:paralleltest // process-global PRX_HOME, see above
+func TestHeadlessRunExitsOneOnCtrlC(t *testing.T) {
+	h := newHarness(t, textRound("answer after cancel"))
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	h.script.gate = gate
+	h.script.entered = entered
+
+	type outcome struct {
+		code   int
+		stdout string
+		stderr string
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var stdout, stderr strings.Builder
+		code := cli.Run([]string{"run", "--dir", h.workspace, "first task"}, &stdout, &stderr)
+		done <- outcome{code, stdout.String(), stderr.String()}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the run never reached the model")
+	}
+
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatalf("sending SIGINT: %v", err)
+	}
+
+	var result outcome
+	select {
+	case result = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the run never exited after SIGINT")
+	}
+	if result.code != 1 {
+		t.Fatalf("exit code = %d, want 1; stderr = %s", result.code, result.stderr)
+	}
+	if !strings.Contains(result.stderr, "interrupted") {
+		t.Fatalf("stderr = %q, want the interruption named", result.stderr)
+	}
+
+	// The gate is still closed; close it so the goroutine's provider can unwind.
+	close(gate)
+
+	sessions := h.sessions(t)
+	if len(sessions) != 1 {
+		t.Fatalf("sessions created = %v, want exactly one", sessions)
+	}
+	messages := h.logMessages(t, sessions[0])
+	var sawTask bool
+	for _, message := range messages {
+		if message.Role == provider.RoleUser && strings.Contains(message.Content, "first task") {
+			sawTask = true
+		}
+	}
+	if !sawTask {
+		t.Fatalf("session log has no user task message: %+v", messages)
+	}
 }
