@@ -157,25 +157,7 @@ func startSession(stdout, stderr io.Writer) (exitCode int) {
 		}
 	}()
 
-	err := tui.Run(context.Background(), tui.Options{
-		In:   os.Stdin,
-		Out:  stdout,
-		Sink: sink,
-		// A submitted message starts a turn. The turn's events reach the program through the sink the builder was given,
-		// so the frontend never sees the controller and the controller never sees a terminal.
-		// The error is returned rather than printed: the program owns the terminal in raw alt-screen mode, so a line
-		// written to stderr now lands on the rendered frame and is painted over on the next update. The composer hands the
-		// text back instead, and the status line says why.
-		Send: func(text string) error {
-			control, runErr := built.Controller.Run(turnCtx, agent.TurnInput{Text: text})
-			if runErr != nil {
-				return runErr
-			}
-			running = control
-			return nil
-		},
-		Now: time.Now, //nolint:forbidigo // the CLI is the boundary that reads the wall clock
-	})
+	err := tui.Run(context.Background(), sessionOptions(turnCtx, built.Controller, &running, os.Stdin, stdout, sink))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", config.BinaryName, err)
 		return exitFailure
@@ -208,6 +190,55 @@ func fileDescriptor(file *os.File) (uintptr, error) {
 		return 0, errors.New("no file")
 	}
 	return file.Fd(), nil
+}
+
+// sessionOptions is everything the program is handed, built where a test can reach it: the send/cancel pair is the
+// only path from a key to the turn, so a field left out here is a key that silently does nothing.
+//
+// A submitted message starts the turn, and the turn's events reach the program through the sink the builder was given:
+// the frontend never sees the controller and the controller never sees a terminal.
+func sessionOptions(
+	turnCtx context.Context,
+	controller turnStarter,
+	running *agent.TurnControl,
+	in io.Reader,
+	out io.Writer,
+	sink *event.ChannelSink,
+) tui.Options {
+	send, cancel := turnWiring(turnCtx, controller, running)
+	return tui.Options{
+		In:     in,
+		Out:    out,
+		Sink:   sink,
+		Send:   send,
+		Cancel: cancel,
+		Now:    time.Now, //nolint:forbidigo // the CLI is the boundary that reads the wall clock
+	}
+}
+
+// turnStarter is the slice of the controller the TUI's wiring needs, so a test can drive the pair without a real one.
+type turnStarter interface {
+	Run(ctx context.Context, input agent.TurnInput) (agent.TurnControl, error)
+}
+
+// turnWiring returns the send/cancel pair the TUI drives. Send starts the turn and remembers it; cancel asks the
+// live turn to stop. A cancelled turn leaves a recovery record for the next one; the CLI's deferred endSession still
+// waits for the turn to finish writing before closing the session.
+func turnWiring(turnCtx context.Context, controller turnStarter, running *agent.TurnControl) (func(string) error, func()) {
+	send := func(text string) error {
+		control, runErr := controller.Run(turnCtx, agent.TurnInput{Text: text})
+		if runErr != nil {
+			return runErr
+		}
+		*running = control
+		return nil
+	}
+	cancel := func() {
+		if *running != nil {
+			(*running).Cancel()
+		}
+	}
+	return send, cancel
 }
 
 // endSession stops the running turn, waits until it has finished writing, and only then closes the session.

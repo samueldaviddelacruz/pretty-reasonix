@@ -49,6 +49,10 @@ type Options struct {
 	// words back rather than clear them. Printing to stderr instead would scribble over the frame the program owns.
 	Send func(string) error
 
+	// Cancel asks the running turn to stop, if one is running. It is nil for a program with no turn behind it, in which
+	// case Escape and Ctrl-C do nothing to a turn — Escape pops an overlay, Ctrl-C quits.
+	Cancel func()
+
 	// Sink is the engine's event channel. When it is set, the program drains it and folds what arrives into one update
 	// per burst; when it is nil the program draws its skeleton and nothing else.
 	Sink *event.ChannelSink
@@ -119,6 +123,19 @@ func Run(ctx context.Context, options Options) error {
 // time passing would.
 type frameMsg struct{}
 
+// globalBinding is one key that belongs to the caller rather than to a mode: it is handled before the overlay stack so
+// no modal can take it away. E12-T3 replaces this list with the config-driven keymap; the actions are named so the
+// registry can be wired without changing dispatch.
+type globalBinding struct {
+	key    string
+	action string
+}
+
+var globalBindings = []globalBinding{
+	{key: "ctrl+c", action: "interrupt"},
+	{key: "esc", action: "cancel-overlay-or-turn"},
+}
+
 // model is the program's state.
 //
 // Deliberately empty of a conversation for now: this ticket is the program, not its contents, and a model that grew
@@ -141,6 +158,11 @@ type model struct {
 	stack    *Stack
 	// send is where a submitted message goes, or nil.
 	send func(string) error
+	// cancel asks the running turn to stop, or nil when there is no turn to stop.
+	cancel func()
+	// stopping is true once the running turn has been asked to stop and has not yet said it has. A cancelled turn is not
+	// a stopped one: a tool or a slow provider can keep it going, and the next Ctrl-C must then quit rather than ask again.
+	stopping bool
 	// lastSent is what was last submitted, so a test can assert that Enter did something without a controller.
 	lastSent string
 	// animating is true while a turn is running: the screen has something to show that changes without an event, and a
@@ -173,6 +195,7 @@ func newModel(options Options) *model {
 		composer: NewComposer(CursorBar),
 		stack:    &Stack{},
 		send:     options.Send,
+		cancel:   options.Cancel,
 		interval: frameInterval(options.FrameInterval),
 	}
 }
@@ -189,11 +212,13 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		// Global bindings first, before the overlay stack: Escape and Ctrl-C are the caller's, and an overlay must not be
 		// able to take away the key that leaves.
-		switch typed.String() {
-		case "ctrl+c":
-			return m, tea.Quit
-		case "esc":
-			m.stack.Pop()
+		for _, binding := range globalBindings {
+			if typed.String() != binding.key {
+				continue
+			}
+			cmd := m.dispatchGlobal(binding.action)
+			m.syncViewport()
+			return m, cmd
 		}
 		// Then the overlay: a modal owns the keyboard, so nothing below it — the composer included — reacts.
 		if m.stack.Swallows() {
@@ -240,6 +265,7 @@ func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				m.animating = true
 			case event.TurnDone:
 				m.animating = false
+				m.stopping = false
 			case event.Notice:
 				if typed.Code == event.CodeSessionWriteFailed {
 					m.unsaved = true
@@ -323,6 +349,40 @@ func followingLabel(v *Viewport) string {
 		return "following"
 	}
 	return "paused"
+}
+
+// dispatchGlobal runs a global binding and returns the command to send, or nil. The handlers are the whole behaviour:
+// interrupt cancels the running turn, and quits when there is nothing to cancel or the turn was already asked to stop;
+// cancel-overlay-or-turn pops the top overlay, or cancels the running turn, or does nothing.
+func (m *model) dispatchGlobal(action string) tea.Cmd {
+	switch action {
+	case "interrupt":
+		if m.animating && !m.stopping {
+			m.cancelTurn()
+			return nil
+		}
+		return tea.Quit
+	case "cancel-overlay-or-turn":
+		if m.stack.Depth() > 0 {
+			m.stack.Pop()
+			return nil
+		}
+		if m.animating {
+			m.cancelTurn()
+			return nil
+		}
+		return nil
+	}
+	return nil
+}
+
+// cancelTurn asks the engine to stop the running turn. The composer stays usable: the turn's events — including the
+// cancelled TurnDone — still arrive and are folded like any other.
+func (m *model) cancelTurn() {
+	m.stopping = true
+	if m.cancel != nil {
+		m.cancel()
+	}
 }
 
 // submit hands the composer's text to the caller and clears it.

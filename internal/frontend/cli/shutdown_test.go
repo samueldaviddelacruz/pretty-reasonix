@@ -7,6 +7,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -127,5 +128,94 @@ func TestEndingWithNoTurnStillCloses(t *testing.T) {
 	err := endSession(func() { stopped = true }, nil, func() error { closed = true; return nil })
 	if err != nil || !closed || !stopped {
 		t.Fatalf("err=%v closed=%v stopped=%v, want a cancelled, closed session", err, closed, stopped)
+	}
+}
+
+// fakeTurnControl is a TurnControl whose Cancel is counted, so a test can assert the CLI's wiring reaches the live turn.
+type fakeTurnControl struct{ cancelled *int }
+
+func (*fakeTurnControl) Done() <-chan struct{} { return nil }
+func (f *fakeTurnControl) Cancel()             { *f.cancelled++ }
+
+type fakeStarter struct {
+	control *fakeTurnControl
+	err     error
+	calls   *int
+}
+
+//nolint:ireturn // the fake implements the same interface the controller returns
+func (f *fakeStarter) Run(_ context.Context, _ agent.TurnInput) (agent.TurnControl, error) {
+	if f.calls != nil {
+		*f.calls++
+	}
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.control, nil
+}
+
+// TestCancelReachesTheLiveTurn: the wiring the TUI hands to Options.Cancel must reach the turn the last send started.
+func TestCancelReachesTheLiveTurn(t *testing.T) {
+	t.Parallel()
+	cancelled := 0
+	control := &fakeTurnControl{cancelled: &cancelled}
+	starter := &fakeStarter{control: control}
+	var running agent.TurnControl
+	send, cancel := turnWiring(context.Background(), starter, &running)
+
+	cancel()
+	if cancelled != 0 {
+		t.Error("cancel reached a turn that was never started")
+	}
+
+	if err := send("hi"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	cancel()
+	if cancelled != 1 {
+		t.Errorf("cancel reached %d times, want 1", cancelled)
+	}
+}
+
+// TestSendFailureLeavesNoTurnBehind: a refused send must not leave the wiring holding a stale turn, so a later cancel
+// cannot reach a turn that is not the one the person meant.
+func TestSendFailureLeavesNoTurnBehind(t *testing.T) {
+	t.Parallel()
+	cancelled := 0
+	starter := &fakeStarter{control: &fakeTurnControl{cancelled: &cancelled}, err: errors.New("already running")}
+	var running agent.TurnControl
+	send, cancel := turnWiring(context.Background(), starter, &running)
+
+	if err := send("hi"); err == nil {
+		t.Fatal("send succeeded, want a refusal")
+	}
+	cancel()
+	if cancelled != 0 {
+		t.Error("cancel reached a turn that was never started")
+	}
+}
+
+// TestTheProgramIsHandedTheCancel: the options startSession gives the program carry the cancel, and it reaches the turn
+// their send started. Without this the wiring above could be right and never connected — Escape and Ctrl-C would
+// then do nothing to a running turn.
+func TestTheProgramIsHandedTheCancel(t *testing.T) {
+	t.Parallel()
+	cancelled := 0
+	starter := &fakeStarter{control: &fakeTurnControl{cancelled: &cancelled}}
+	var running agent.TurnControl
+	options := sessionOptions(context.Background(), starter, &running, nil, nil, nil)
+
+	if options.Send == nil || options.Cancel == nil {
+		t.Fatalf("send set=%v cancel set=%v, want both", options.Send != nil, options.Cancel != nil)
+	}
+	if err := options.Send("hi"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	options.Cancel()
+	if cancelled != 1 {
+		t.Errorf("the program's cancel reached the turn %d times, want 1", cancelled)
+	}
+	if running == nil {
+		t.Error("the turn the program started is not the one the session will wait for on exit")
 	}
 }

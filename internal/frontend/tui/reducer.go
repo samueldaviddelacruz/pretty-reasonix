@@ -224,6 +224,9 @@ func (r *Reducer) Apply(e event.Event) {
 
 	case event.TurnDone:
 		// Everything still open belongs to a turn that is over, so it is final now whatever it says.
+		if typed.Status == event.StatusCancelled && !r.hasRow("turn.cancelled/"+typed.TurnID) {
+			r.append(Row{ID: "turn.cancelled/" + typed.TurnID, Kind: RowNotice, Text: "turn cancelled"})
+		}
 		for index := range r.rows {
 			r.rows[index].Settled = true
 		}
