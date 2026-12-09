@@ -111,6 +111,14 @@ var mutants = []mutant{
 		mustFail: "TestASecondCtrlCQuitsATurnThatHasNotStopped",
 	},
 	{
+		name:     "a model switch keeps the old model's effort",
+		pkg:      "internal/agent",
+		source:   "internal/agent/controller.go",
+		old:      "c.policy.Effort = switched.Effort",
+		new:      "_ = switched.Effort",
+		mustFail: "TestSwitchModelBetweenTurns",
+	},
+	{
 		name:     "the documented context window becomes a guess",
 		pkg:      "internal/model",
 		source:   "internal/model/resolve.go",

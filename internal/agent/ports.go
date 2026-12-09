@@ -22,6 +22,14 @@ var ErrNoTurn = errors.New("no turn is waiting for a decision")
 // change to the session, not to a turn: the running turn keeps the provider and model it began under.
 var ErrSwitchWhileRunning = errors.New("a turn is running; switch between turns")
 
+// Switched is what a model switch resolved: the model, the effort checked against it, and the
+// provider that serves it. They travel together because each is only right for the other two.
+type Switched struct {
+	Model    model.Model
+	Effort   provider.Effort
+	Provider provider.Provider
+}
+
 // TurnInput is what a frontend asks for when it starts a turn.
 type TurnInput struct {
 	// Text is what the person typed.

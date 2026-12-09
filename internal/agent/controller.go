@@ -41,9 +41,10 @@ type Deps struct {
 	// SystemPrompt replaces the built-in prompt. Empty takes the built-in, rendered for the
 	// workspace root in the policy.
 	SystemPrompt string
-	// SwitchModel resolves a reference and builds or reuses the provider for it. It is the one
-	// door through which the session changes model, and it is only callable between turns.
-	SwitchModel func(reference string) (model.Model, provider.Provider, error)
+	// SwitchModel resolves a reference, checks the session's effort against the model it names, and
+	// builds or reuses the provider for it. It is the one door through which the session changes
+	// model, and the controller only opens it between turns.
+	SwitchModel func(reference string) (Switched, error)
 }
 
 // Controller is the only thing a frontend calls.
@@ -62,7 +63,7 @@ type Controller struct {
 	registry     *sessiontool.Registry
 	boundary     sessiontool.Boundary
 	maxSteps     int
-	switchModel  func(reference string) (model.Model, provider.Provider, error)
+	switchModel  func(reference string) (Switched, error)
 
 	mu      sync.Mutex
 	policy  Policy
@@ -149,17 +150,21 @@ func (c *Controller) SwitchModel(reference string) (model.Model, error) {
 	if c.current != nil {
 		return model.Model{}, ErrSwitchWhileRunning
 	}
-	resolved, provider, err := c.switchModel(reference)
+	switched, err := c.switchModel(reference)
 	if err != nil {
 		return model.Model{}, err
 	}
-	if provider == nil {
+	if switched.Provider == nil {
 		return model.Model{}, errors.New("model switching returned no provider")
 	}
-	c.provider = provider
-	c.policy.Model = resolved
-	c.models = []model.Model{resolved}
-	return resolved, nil
+	// The effort moves with the model, because it was only ever checked against the old one: a level
+	// one model offers can be one the next does not, and sending it anyway is the quiet mismatch the
+	// effort rule exists to refuse.
+	c.provider = switched.Provider
+	c.policy.Model = switched.Model
+	c.policy.Effort = switched.Effort
+	c.models = []model.Model{switched.Model}
+	return switched.Model, nil
 }
 
 // turn is one running turn: the handle a frontend holds and the channel it is told through.
@@ -352,7 +357,13 @@ func (c *Controller) takeRecovery() *Recovery {
 func (c *Controller) Messages() []session.Message { return c.transcript.All() }
 
 // Models are the ones this session may use.
-func (c *Controller) Models() []model.Model { return c.models }
+//
+// Read under the lock, because a switch replaces it.
+func (c *Controller) Models() []model.Model {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.models
+}
 
 // Tools are the tool names available to the model.
 func (c *Controller) Tools() []string { return c.tools }
