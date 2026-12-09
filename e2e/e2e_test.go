@@ -698,3 +698,35 @@ func TestHeadlessRunRefusesASessionInUse(t *testing.T) {
 		t.Fatalf("session log = %v, want the first run's answer", messages)
 	}
 }
+
+// TestHeadlessRunSendsTheSystemPrompt is E4-T15 through the real command path: the configured prompt, or
+// the built-in one naming the workspace, is the first message the model sees. The unit tests cannot see
+// whether assembly hands the configuration's prompt to the controller at all.
+//
+//nolint:paralleltest // process-global PRX_HOME, see above
+func TestHeadlessRunSendsTheSystemPrompt(t *testing.T) {
+	t.Run("the built-in prompt names the workspace", func(t *testing.T) {
+		h := newHarness(t, textRound("ok"))
+		if code, _, stderr := h.run(t, "--dir", h.workspace, "hello"); code != 0 {
+			t.Fatalf("exit code = %d; stderr = %s", code, stderr)
+		}
+		first := h.script.requestsSeen()[0].Messages[0]
+		if first.Role != provider.RoleSystem || !strings.Contains(first.Content, "Workspace root: "+h.workspace+"\n") {
+			t.Errorf("the first message is a %s message:\n%s\nwant the built-in prompt naming %s", first.Role, first.Content, h.workspace)
+		}
+	})
+	t.Run("a configured prompt file replaces it", func(t *testing.T) {
+		h := newHarness(t, textRound("ok"))
+		if err := os.WriteFile(filepath.Join(h.home, "prompt.md"), []byte("you are the configured prompt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeConfig(t, h.home, h.name, "\n[agent]\nsystem_prompt_file = \"prompt.md\"\n")
+		if code, _, stderr := h.run(t, "--dir", h.workspace, "hello"); code != 0 {
+			t.Fatalf("exit code = %d; stderr = %s", code, stderr)
+		}
+		first := h.script.requestsSeen()[0].Messages[0]
+		if first.Role != provider.RoleSystem || first.Content != "you are the configured prompt" {
+			t.Errorf("the first message is a %s message %q, want the configured prompt", first.Role, first.Content)
+		}
+	})
+}

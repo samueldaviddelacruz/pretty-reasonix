@@ -87,6 +87,14 @@ var mutants = []mutant{
 		mustFail: "TestARetryReplaysTheIdenticalRequest",
 	},
 	{
+		name:     "the system prompt is left out of the request",
+		pkg:      "internal/agent",
+		source:   "internal/agent/round.go",
+		old:      "messages = append([]provider.Message{{Role: provider.RoleSystem, Content: c.systemPrompt}}, messages...)",
+		new:      "",
+		mustFail: "TestTheSystemPromptLeadsEveryRequestUnchanged",
+	},
+	{
 		name:     "the running turn reads the live policy instead of the one it froze",
 		pkg:      "internal/agent",
 		source:   "internal/agent/controller.go",

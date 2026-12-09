@@ -38,6 +38,9 @@ type Deps struct {
 	// Schemas are the tool definitions the model is shown. They arrive from the tool registry rather
 	// than being derived from Tools, because a name is not a description and a schema is.
 	Schemas []provider.ToolSchema
+	// SystemPrompt replaces the built-in prompt. Empty takes the built-in, rendered for the
+	// workspace root in the policy.
+	SystemPrompt string
 }
 
 // Controller is the only thing a frontend calls.
@@ -46,15 +49,16 @@ type Deps struct {
 // may use — so that a frontend never assembles them for itself. That is the rule §6.2 states and this
 // type is what makes it true: there is no other exported way in.
 type Controller struct {
-	provider   provider.Provider
-	transcript *session.Transcript
-	sink       event.Sink
-	models     []model.Model
-	tools      []string
-	schemas    []provider.ToolSchema
-	registry   *sessiontool.Registry
-	boundary   sessiontool.Boundary
-	maxSteps   int
+	systemPrompt string
+	provider     provider.Provider
+	transcript   *session.Transcript
+	sink         event.Sink
+	models       []model.Model
+	tools        []string
+	schemas      []provider.ToolSchema
+	registry     *sessiontool.Registry
+	boundary     sessiontool.Boundary
+	maxSteps     int
 
 	mu      sync.Mutex
 	policy  Policy
@@ -83,18 +87,23 @@ func NewController(d Deps) (*Controller, error) {
 	if policy.Preset == "" {
 		policy.Preset = PresetBalanced
 	}
+	systemPrompt := d.SystemPrompt
+	if systemPrompt == "" {
+		systemPrompt = BuiltInSystemPrompt(policy.Sandbox.WorkspaceRoot)
+	}
 	return &Controller{
-		provider:   d.Provider,
-		transcript: d.Transcript,
-		sink:       d.Sink,
-		models:     d.Models,
-		tools:      d.Tools,
-		schemas:    d.Schemas,
-		registry:   d.Registry,
-		boundary:   d.Boundary,
-		maxSteps:   maxStepsOr(d.MaxSteps),
-		policy:     policy,
-		nextTurn:   nextTurnAfter(d.Transcript),
+		systemPrompt: systemPrompt,
+		provider:     d.Provider,
+		transcript:   d.Transcript,
+		sink:         d.Sink,
+		models:       d.Models,
+		tools:        d.Tools,
+		schemas:      d.Schemas,
+		registry:     d.Registry,
+		boundary:     d.Boundary,
+		maxSteps:     maxStepsOr(d.MaxSteps),
+		policy:       policy,
+		nextTurn:     nextTurnAfter(d.Transcript),
 	}, nil
 }
 
