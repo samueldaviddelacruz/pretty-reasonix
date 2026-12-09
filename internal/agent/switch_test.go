@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"pretty-reasonix/internal/agent"
@@ -66,6 +67,21 @@ func TestSwitchModelBetweenTurns(t *testing.T) {
 	}
 	if got := len(providerB.seen()); got != 1 {
 		t.Fatalf("provider B received %d requests, want 1", got)
+	}
+
+	// The switched model is what the next turn was authorised under, so its policy block names it.
+	var secondBlock string
+	for _, m := range c.Messages() {
+		if m.HostAuthored && strings.HasSuffix(m.ID, "/policy") && strings.Contains(m.Content, "preset:") {
+			secondBlock = m.Content
+		}
+	}
+	if !strings.Contains(secondBlock, "model: m") {
+		t.Fatalf("the next turn's policy block does not name the switched model:\n%s", secondBlock)
+	}
+	// And the session's model list tracks the switch, so a picker built from it is honest.
+	if got := c.Models(); len(got) != 1 || got[0].Provider != "b" {
+		t.Fatalf("Models() = %+v, want the switched model", got)
 	}
 }
 

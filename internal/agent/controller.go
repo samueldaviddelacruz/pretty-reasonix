@@ -158,6 +158,7 @@ func (c *Controller) SwitchModel(reference string) (model.Model, error) {
 	}
 	c.provider = provider
 	c.policy.Model = resolved
+	c.models = []model.Model{resolved}
 	return resolved, nil
 }
 

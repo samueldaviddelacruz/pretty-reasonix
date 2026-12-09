@@ -54,7 +54,7 @@ type History interface {
 
 // Capabilities is what this session can do, for a frontend to show rather than guess.
 type Capabilities interface {
-	// Models are the ones this session may use.
+	// Models are the ones this session may use; a switch replaces the list with the new model.
 	Models() []model.Model
 	// Tools are the tool names available to the model.
 	Tools() []string

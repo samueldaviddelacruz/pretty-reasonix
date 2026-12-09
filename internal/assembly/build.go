@@ -136,7 +136,9 @@ func Build(options Options) (*Run, error) {
 	// The one switch door: resolves a reference and builds or reuses the provider for it. Providers are
 	// cached per model, because rebuilding one on every switch would throw away the connection and the
 	// vendor's prefix cache for a switch that happens between turns.
-	builtProviders := map[string]provider.Provider{}
+	builtProviders := map[string]provider.Provider{
+		resolved.Provider + "/" + resolved.Name: built,
+	}
 	switchModel := func(reference string) (model.Model, provider.Provider, error) {
 		switched, resolveErr := model.Resolve(loaded.Config, reference)
 		if resolveErr != nil {
