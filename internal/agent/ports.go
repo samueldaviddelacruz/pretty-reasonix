@@ -18,13 +18,22 @@ import (
 // ErrNoTurn reports a decision delivered for a turn that is not waiting for one.
 var ErrNoTurn = errors.New("no turn is waiting for a decision")
 
+// ErrSwitchWhileRunning reports a model switch attempted while a turn is in flight. A switch is a
+// change to the session, not to a turn: the running turn keeps the provider and model it began under.
+var ErrSwitchWhileRunning = errors.New("a turn is running; switch between turns")
+
+// Switched is what a model switch resolved: the model, the effort checked against it, and the
+// provider that serves it. They travel together because each is only right for the other two.
+type Switched struct {
+	Model    model.Model
+	Effort   provider.Effort
+	Provider provider.Provider
+}
+
 // TurnInput is what a frontend asks for when it starts a turn.
 type TurnInput struct {
 	// Text is what the person typed.
 	Text string
-	// Model is the resolved model to run against, so the controller never resolves a reference
-	// itself: choosing is the assembly's job, and the turn only carries the answer.
-	Model model.Model
 	// Effort is the resolved reasoning effort, already checked against what the model offers.
 	Effort provider.Effort
 }
@@ -53,7 +62,7 @@ type History interface {
 
 // Capabilities is what this session can do, for a frontend to show rather than guess.
 type Capabilities interface {
-	// Models are the ones this session may use.
+	// Models are the ones this session may use; a switch replaces the list with the new model.
 	Models() []model.Model
 	// Tools are the tool names available to the model.
 	Tools() []string

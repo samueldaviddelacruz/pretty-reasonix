@@ -41,6 +41,10 @@ type Deps struct {
 	// SystemPrompt replaces the built-in prompt. Empty takes the built-in, rendered for the
 	// workspace root in the policy.
 	SystemPrompt string
+	// SwitchModel resolves a reference, checks the session's effort against the model it names, and
+	// builds or reuses the provider for it. It is the one door through which the session changes
+	// model, and the controller only opens it between turns.
+	SwitchModel func(reference string) (Switched, error)
 }
 
 // Controller is the only thing a frontend calls.
@@ -59,6 +63,7 @@ type Controller struct {
 	registry     *sessiontool.Registry
 	boundary     sessiontool.Boundary
 	maxSteps     int
+	switchModel  func(reference string) (Switched, error)
 
 	mu      sync.Mutex
 	policy  Policy
@@ -102,6 +107,7 @@ func NewController(d Deps) (*Controller, error) {
 		registry:     d.Registry,
 		boundary:     d.Boundary,
 		maxSteps:     maxStepsOr(d.MaxSteps),
+		switchModel:  d.SwitchModel,
 		policy:       policy,
 		nextTurn:     nextTurnAfter(d.Transcript),
 	}, nil
@@ -128,6 +134,39 @@ func (c *Controller) Policy() Policy {
 	return c.policy
 }
 
+// SwitchModel changes the model for turns that have not started yet.
+//
+// A switch is a change to the session, not a field on each turn: a running turn keeps the provider and
+// model it began under, because its policy block, output cap and the request prefix are all frozen at
+// its start. A model change discards the provider's cache, so it is a deliberate act, never something a
+// turn does quietly. The reference is resolved here, not by the caller, so a caller cannot hand the
+// session a model the configuration does not offer.
+func (c *Controller) SwitchModel(reference string) (model.Model, error) {
+	if c.switchModel == nil {
+		return model.Model{}, errors.New("model switching is not available")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.current != nil {
+		return model.Model{}, ErrSwitchWhileRunning
+	}
+	switched, err := c.switchModel(reference)
+	if err != nil {
+		return model.Model{}, err
+	}
+	if switched.Provider == nil {
+		return model.Model{}, errors.New("model switching returned no provider")
+	}
+	// The effort moves with the model, because it was only ever checked against the old one: a level
+	// one model offers can be one the next does not, and sending it anyway is the quiet mismatch the
+	// effort rule exists to refuse.
+	c.provider = switched.Provider
+	c.policy.Model = switched.Model
+	c.policy.Effort = switched.Effort
+	c.models = []model.Model{switched.Model}
+	return switched.Model, nil
+}
+
 // turn is one running turn: the handle a frontend holds and the channel it is told through.
 type turn struct {
 	id        string
@@ -152,7 +191,7 @@ func (t *turn) finish() { t.closeOnce.Do(func() { close(t.done) }) }
 //
 //nolint:ireturn // TurnControl is the port E4-T2 exists to declare
 func (c *Controller) Run(ctx context.Context, input TurnInput) (TurnControl, error) {
-	if input.Text == "" && !hasModel(input.Model) {
+	if input.Text == "" {
 		return nil, errors.New("a turn needs something to answer")
 	}
 	// Refused rather than defaulted: a nil context is a caller bug, and substituting Background here
@@ -173,9 +212,6 @@ func (c *Controller) Run(ctx context.Context, input TurnInput) (TurnControl, err
 	// from this moment on applies to the next turn, which is what makes a mid-turn change harmless
 	// rather than a race.
 	frozen := c.policy
-	if hasModel(input.Model) {
-		frozen.Model = input.Model
-	}
 	if input.Effort.IsSet() {
 		frozen.Effort = input.Effort
 	}
@@ -321,7 +357,13 @@ func (c *Controller) takeRecovery() *Recovery {
 func (c *Controller) Messages() []session.Message { return c.transcript.All() }
 
 // Models are the ones this session may use.
-func (c *Controller) Models() []model.Model { return c.models }
+//
+// Read under the lock, because a switch replaces it.
+func (c *Controller) Models() []model.Model {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.models
+}
 
 // Tools are the tool names available to the model.
 func (c *Controller) Tools() []string { return c.tools }
@@ -339,9 +381,6 @@ func (c *Controller) Answer(callID string, _ event.Decision) error {
 	}
 	return nil
 }
-
-// hasModel reports whether a model was resolved, since a zero Model runs against nothing.
-func hasModel(m model.Model) bool { return m.Name != "" }
 
 // turnIDPattern finds the turn number in a message id. Other ids are left alone: a log may hold messages no turn wrote.
 var turnIDPattern = regexp.MustCompile(`^turn-([0-9]+)/`)

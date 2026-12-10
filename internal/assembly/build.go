@@ -133,6 +133,9 @@ func Build(options Options) (*Run, error) {
 		return nil, err
 	}
 
+	switches := newSwitcher(loaded.Config, options.Effort, resolved, built,
+		func(m model.Model) (provider.Provider, error) { return newProvider(paths, loaded.Config, m) })
+
 	// One session per run, created here so that persistence is a wiring decision rather than something the loop knows
 	// about. Resuming is E9-T5's flags; this ticket only has to make a run outlive itself.
 	if options.Now.IsZero() {
@@ -187,9 +190,10 @@ func Build(options Options) (*Run, error) {
 			Permissions: loaded.Config.Permissions,
 			Sandbox:     loaded.Config.Sandbox,
 		},
-		Models:  []model.Model{resolved},
-		Tools:   registry.Names(),
-		Schemas: registry.Schemas(),
+		SwitchModel: switches.Switch,
+		Models:      []model.Model{resolved},
+		Tools:       registry.Names(),
+		Schemas:     registry.Schemas(),
 		// Handed over here rather than defaulted in the controller: a turn without a registry can only
 		// talk, and that should be a decision, not an accident.
 		Registry: registry,
